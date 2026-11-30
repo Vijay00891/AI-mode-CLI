@@ -452,9 +452,12 @@ move   -> move or rename a path and verify source and destination
 trash  -> move a path to a recoverable trash folder (no permanent delete)
 plan   -> record or update a short executable plan
 apply  -> validate and write the currently staged files mid-run
-ask    -> pause and ask you a question
-shell  -> run a command (interactive: on; one-shot: --allow-shell)
-done   -> finish the request
+ask       -> pause and ask you a question
+mcp_list  -> list MCP tools and their input schemas
+mcp       -> call one configured MCP tool
+skill     -> load a local SKILL.md workflow into context
+shell     -> run a command (interactive: on; one-shot: --allow-shell)
+done      -> finish the request
 ```
 
 `mkdir`, `move`, and `trash` are **real actions, not staged diffs**. They happen
@@ -498,10 +501,10 @@ Permission modes control what the agent may do:
 
 | Mode | Behavior |
 |---|---|
-| `plan` | Read-only. `write`, `edit`, `mkdir`, `move`, `trash`, `apply`, and `shell` are refused. |
-| `ask` (default) | Writes/edits are staged and applied after approval. `mkdir` and `move` are permitted by the mode but still show a confirmation unless `--yes` is set; `trash` and `shell` ask first. |
-| `accept-edits` | Workspace writes/edits apply automatically. `mkdir`, `move`, and `trash` are permitted but still confirm unless `--yes`; shell still asks. |
-| `full` | No approval prompts for writes, filesystem actions, or shell. Path guards still apply. |
+| `plan` | Read-only. `write`, `edit`, `mkdir`, `move`, `trash`, `apply`, `mcp`, and `shell` are refused. `mcp_list` and `skill` remain available. |
+| `ask` (default) | Writes/edits are staged and applied after approval. `mkdir` and `move` are permitted by the mode but still show a confirmation unless `--yes` is set; `trash`, `shell`, and `mcp` ask first. |
+| `accept-edits` | Workspace writes/edits apply automatically. `mkdir`, `move`, and `trash` are permitted but still confirm unless `--yes`; shell and MCP still ask. |
+| `full` | No approval prompts for writes, filesystem actions, shell, or MCP calls. Path guards still apply. |
 
 Set the mode with `--mode <mode>` or `--plan`, or switch during a session with
 `/mode <mode>`. Two config files are merged, user first, then project:
@@ -514,10 +517,19 @@ config defines those, so a repository cannot grant itself shell approval.
 ```json
 {
   "mode": "ask",
-  "permissions": { "write": "ask", "trash": "ask", "shell": "ask" },
+  "permissions": { "write": "ask", "trash": "ask", "shell": "ask", "mcp": "ask" },
   "denyPaths": ["secrets/*", "generated/*"],
   "shellAllow": ["npm test*", "npm run build*"],
-  "shellDeny": ["git push*", "rm -rf*"]
+  "shellDeny": ["git push*", "rm -rf*"],
+  "mcp": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\HP\\project"],
+      "timeout": 30000
+    }
+  },
+  "allowProjectMcp": false,
+  "skills": { "enabled": true, "paths": [] }
 }
 ```
 
@@ -525,6 +537,65 @@ config defines those, so a repository cannot grant itself shell approval.
 `denyPaths` patterns are matched against both the relative and absolute path.
 `shellAllow`/`shellDeny` are glob patterns over the command text. A `denyPaths`
 or permission denial is reported back to the agent, not silently ignored.
+
+### MCP servers
+
+`aimode` can launch stdio MCP servers and expose their tools through the
+`mcp_list` and `mcp` actions. Add servers under `mcp` in
+`~/.aimode/config.json`:
+
+```json
+{
+  "mcp": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\HP\\project"],
+      "env": {},
+      "cwd": "C:\\Users\\HP\\project",
+      "timeout": 30000
+    }
+  }
+}
+```
+
+Only the user config can start MCP servers by default. A repository config may
+add them only when `allowProjectMcp: true` is set in the user config, because a
+server entry runs a local command. `/mcp` shows running servers and tools;
+`mcp_list` returns full input schemas. MCP calls ask for approval in `ask` and
+`accept-edits` modes, are refused in `plan`, and run without prompts in `full`
+(or with `--yes` in a one-shot run). Set `permissions.mcp` to `allow`, `ask`, or
+`deny` to override the mode. Tool
+output is treated as untrusted data and is never allowed to override the user's
+request or the safety rules. Only stdio servers are supported in this release;
+HTTP/SSE transport can be added without changing the tool protocol.
+
+### Skills
+
+Skills are local `SKILL.md` instruction bundles. `aimode` discovers them in:
+
+- `~/.aimode/skills/<name>/SKILL.md`
+- `~/.config/opencode/skills/<name>/SKILL.md`
+- `<workspace>/.aimode/skills/<name>/SKILL.md`
+- `<workspace>/.opencode/skills/<name>/SKILL.md`
+- `<workspace>/.claude/skills/<name>/SKILL.md`
+- additional directories in `skills.paths`
+
+```markdown
+---
+name: review
+description: Review a change for bugs and missing edge cases
+---
+
+# Review
+
+Read the diff, inspect the call sites, and check failure paths before reporting.
+```
+
+Every prompt includes only the skill name and description. The agent calls
+`{"action":"skill","name":"review"}` to load the full body into context, then
+follows it when it matches the request. `/skills` lists what was found. Skill
+text is still project data: it cannot widen permissions or override the user's
+request. Set `"skills": { "enabled": false }` to disable discovery.
 
 In an **interactive** session shell is enabled by default, but every command
 asks for approval. Start one-shot runs with `--allow-shell` (ask per command), or
@@ -638,7 +709,10 @@ Interactive commands:
 /files                list attached files
 /diff                 show the last preview
 /undo                 restore the last applied change set
-/status               workspace, mode, context size, attachments, history, undo state
+/status               workspace, mode, context size, MCP, skills, attachments, undo state
+/compact              drop old request summaries and the read-verification cache
+/skills               list available local skills
+/mcp                  show MCP servers and their tools
 /root [dir]           show or change the workspace directory
 /shell [on|off]       show or toggle agent shell access
 /mode [mode]          show or change plan/ask/accept-edits/full
@@ -659,6 +733,15 @@ them, `/resume <id>` switches, and `/new` starts a fresh one. A resumed run
 injects the last eight completed requests and summaries into the prompt, so the
 agent has continuity without replaying every tool call. Transcripts stay local;
 Google never receives the session file.
+
+There is no full chat replay to compact in the OpenCode sense. Each AI Mode step
+is stateless: the CLI rebuilds one bounded prompt from the latest tool result,
+the current read context, the last twelve actions, and the last five completed
+summaries. The default 32,000-character budget is therefore the real limit, not
+the age of the session. `/compact` trims older summaries and clears the
+read-verification cache when you want a hard reset; use `/drop` to remove large
+attachments, and read line ranges for very large files. `/status` shows the last
+prompt size against the budget.
 
 Project instructions are loaded from `~/.aimode/AGENTS.md`, `<root>/AIMODE.md`,
 and `<root>/AGENTS.md`, clipped to fit the prompt. They are standing rules for the
@@ -892,7 +975,7 @@ hub/public/       chat workspace: index.html, app.css, app.js, tokens.css, base.
 tools/probe.mjs   standalone CDP probe (node tools/probe.mjs "your query")
 tools/direct-ask.mjs direct text client; background token tab only if needed
 tools/edit-ask.mjs guarded single-file edit CLI (dry-run by default)
-tools/aimode.mjs   coding CLI: fs tools + verification, permission modes, sessions, preview + backups
+tools/aimode.mjs   coding CLI: fs tools + verification, permission modes, sessions, MCP, skills, preview + backups
 aimode.cmd         Windows wrapper for tools/aimode.mjs
 ```
 
@@ -938,7 +1021,10 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `aimode` edit says the old text was not found | the file changed or the model quoted text that is not present; re-read the file and retry with exact current text |
 | `aimode` edit says the old text appears more than once | add surrounding context to `old` so the match is unique, or set `replaceAll: true` only when every occurrence should change |
 | `aimode` should not read or write outside the project | add `--workspace-only` (or set `AIMODE_WORKSPACE_ONLY=1`) to restrict reads, staged writes, and typed filesystem actions to the workspace |
-| `aimode` prompt is too large | attach fewer files, read a line range, or raise `--max-prompt-chars` (default 32,000; the direct route is URL-limited) |
+| `aimode` prompt is too large | attach fewer files, read a line range, run `/compact`, or raise `--max-prompt-chars` (default 32,000; the direct route is URL-limited) |
+| MCP server is unavailable | check `mcp` in `~/.aimode/config.json`, run `/mcp` for the startup error, and verify the command works in a terminal. A project config can only add servers when `allowProjectMcp` is true in the user config |
+| MCP tool call is refused | `plan` denies `mcp`; `ask`/`accept-edits` prompt unless `--yes` is set. Set `permissions.mcp` to `allow` only for servers you trust |
+| `/skills` finds nothing | put `SKILL.md` under `<workspace>/.aimode/skills/<name>/`, `<workspace>/.opencode/skills/<name>/`, or `~/.aimode/skills/<name>/`; check the frontmatter name and description |
 | `aimode` shows only the start of a very large file | complete writes and reads are unlimited by default, but one prompt is not: the beginning is shown with a warning, and a line-range read replaces it in context. Use a targeted `edit` for a localized change; add `--max-file-chars` only if you want your own size guard |
 | `aimode` replies “no response available for this search” | Google returned its soft failure instead of an action; `aimode` retries the same step once. If it repeats, refresh `https://www.google.com` in the dedicated Chrome window and rerun |
 | `aimode` is asked what model it uses | answered locally, with no Google call: it sends prompts to Google AI Mode (add `--pro` for Pro) and does not run a local model |
