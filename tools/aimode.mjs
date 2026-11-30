@@ -50,7 +50,7 @@ const execFileAsync = promisify(execFile);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIRECT = join(SCRIPT_DIR, "direct-ask.mjs");
 const DEFAULT_BROWSER = join(SCRIPT_DIR, "browser-ask.mjs");
-const VERSION = "0.10.4";
+const VERSION = "0.10.5";
 const MIN_PROMPT_CHARS = 4000;
 const MAX_IMAGE_PROMPT_CHARS = 8192;
 // AI Mode answers image threads more reliably when the first sentence is a
@@ -401,7 +401,7 @@ ${bold("Options:")}
   --max-steps <n>          Optional step cap (default: unlimited; 0 = unlimited)
   --max-file-chars <n>     Complete write/read guard in characters
                            (default 0: unlimited)
-  --max-prompt-chars <n>   Maximum prompt sent to AI Mode (default: 16000)
+  --max-prompt-chars <n>   Maximum prompt sent to AI Mode (default: 32000)
   --image <path>           Attach an image natively (repeatable; first use uploads,
                            later steps reuse the cached image; 8192-char limit)
   --step-delay <ms>        Delay between AI calls (default: 1200)
@@ -470,7 +470,7 @@ function parseArgs(argv) {
     version: false,
     maxSteps: 0,
     maxFileChars: 0,
-    maxPromptChars: 16000,
+    maxPromptChars: 32000,
     stepDelay: 1200,
     allowShell: process.env.AIMODE_ALLOW_SHELL === "1",
     shellChoice: false,
@@ -5490,7 +5490,6 @@ async function runAgent(session, request, options) {
   let finished = false;
   let attachmentsProvided = true;
   let stopReason = "";
-  let duplicateReads = 0;
   const shellRepeatCounts = new Map();
   let lastAskQuestion = "";
   let askRepeats = 0;
@@ -5519,7 +5518,6 @@ async function runAgent(session, request, options) {
   const fsExpectation = detectFsExpectation(request);
 
   function noteProgress({ keepShellRepeats = false } = {}) {
-    duplicateReads = 0;
     if (!keepShellRepeats) shellRepeatCounts.clear();
   }
 
@@ -5665,10 +5663,12 @@ async function runAgent(session, request, options) {
 
   const nonce = `AIMODE-${randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`;
   const stepLimit = Number(options.maxSteps) || 0;
-  const promptCap = Number(options.maxPromptChars) || 16000;
-  // Keep staged-file context readable in one prompt. The base prompt is
-  // roughly 4-5k characters, so 10.4k of context still fits the 16k default.
-  const readContextBudget = Math.min(10400, Math.max(1500, Math.floor(promptCap * 0.65)));
+  const promptCap = Number(options.maxPromptChars) || 32000;
+  // Reserve room for the fixed instruction block and let the rest of the prompt
+  // hold the files the agent actually read. This keeps small multi-file edits
+  // (for example index.html + script.js + styles.css) together instead of
+  // evicting one file and making the agent re-read it.
+  const readContextBudget = Math.max(3000, promptCap - 10000);
 
   while (stepLimit === 0 || steps < stepLimit) {
     steps += 1;
@@ -5869,7 +5869,6 @@ async function runAgent(session, request, options) {
               existing.endLine === read.endLine
           );
         if (alreadyStaged) {
-          duplicateReads += 1;
           actionHistory.push(`re-read ${read.rel} (already staged)`);
           latest =
             `You already staged ${read.rel}; its staged content is in the read context above. ` +
@@ -5896,7 +5895,6 @@ async function runAgent(session, request, options) {
           } else {
             existing.seq = entry.seq;
           }
-          duplicateReads = duplicate ? duplicateReads + 1 : 0;
           actionHistory.push(
             duplicate
               ? `re-read ${read.rel} (content already provided)`
@@ -5914,12 +5912,6 @@ async function runAgent(session, request, options) {
               "\nThis file is larger than the prompt's read space, so only its beginning is shown above. " +
               "For a localized change, use a targeted edit. Before rewriting the whole file, read the remaining line ranges.";
           }
-          if (duplicateReads >= 2) {
-            latest +=
-              "\nYou have already been given this file. Reading it again cannot help. " +
-              "Do not emit another read for it: use the exact content above and emit edit or write now, " +
-              "or call done if no change is needed.";
-          }
         }
         if (!options.json) {
           const meta = duplicate
@@ -5928,15 +5920,6 @@ async function runAgent(session, request, options) {
               ? "complete"
               : `lines ${read.startLine}-${read.endLine} of ${read.totalLines}`;
           uiAction(glyph.read, "read", `${blue(read.rel)} ${dim(meta)}`);
-        }
-        if (duplicateReads >= 4) {
-          stopReason =
-            `Stopped because the agent repeated file reads ${duplicateReads} times ` +
-            "without making further progress (the last was " + read.rel + ").";
-          summary = stopReason;
-          actionHistory.push(stopReason);
-          if (!options.json) uiWarning(stopReason);
-          break;
         }
       } else if (action.action === "mkdir") {
         const mkdirPermission = session.requirePermission("mkdir", action.path);

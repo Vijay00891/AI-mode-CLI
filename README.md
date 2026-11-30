@@ -694,7 +694,9 @@ Use `--max-steps <n>` only if you want your own cap (`0` means unlimited). Files
 that were read or staged are kept in the request context so the agent does not
 have to re-read them, and the instructions allow materially different revisions
 of the same file while discouraging repeated cosmetic rewrites. The loop waits
-1.2 s between calls and budgets the prompt at 16,000 characters. Complete
+1.2 s between calls and budgets the prompt at 32,000 characters by default.
+Repeated file reads are never stopped by a repeat counter: if the prompt budget
+drops a file, the agent may read it again. Complete
 `write` actions are **not capped by default**: real source files often exceed
 10,000 characters, and a size ceiling forced the agent into partial patches or
 a dead end. `--max-file-chars <n>` still adds your own guard (`0`, the default,
@@ -703,9 +705,8 @@ whole file: it patches an existing file up to the 2 MB read ceiling. The prompt
 budget still applies, so a file larger than one prompt is shown as a head
 excerpt with an explicit warning, and an edit on a very large file may need a
 narrower instruction or a higher `--max-prompt-chars`. The prompt limit is
-deliberate: the
-direct client puts the prompt in a GET URL, and long prompts can fail. Use
-`--max-prompt-chars` and `--step-delay` to adjust it, or
+deliberate: the direct client puts the prompt in a GET URL, and extremely long
+prompts can fail. Use `--max-prompt-chars` and `--step-delay` to adjust it, or
 use the single-file `edit-ask` path for whole-file rewrites. Shell commands use
 `--shell-timeout` (default 120 s) and `--max-shell-output` (default 8,000
 characters per stream, sent back to the agent). The direct transport renders AI
@@ -932,11 +933,12 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `--resume <id>` cannot find the session | the id may belong to another workspace. Start `aimode` with that workspace's `--root`, then use `/resume <id>` or `--resume <id>` |
 | a project `.aimode/config.json` seems ignored | a project config can only tighten the user config. `plan`/`ask`/`accept-edits`/`full` and per-tool permissions are merged toward the stricter value; deny lists are combined |
 | `/root` changes the folder but `--continue` misses later turns | fixed in 0.10.4: switching workspaces now rebinds the JSONL session file under the new workspace and reloads its config |
-| project rules are ignored | put them in `<root>/AIMODE.md`, `<root>/AGENTS.md`, or `~/.aimode/AGENTS.md`. They are clipped to the 16k prompt budget; `/status` shows context size. `.gitignore` filters discovery, so a file ignored there may not appear in the tree or `glob` |
+| the agent stops after re-reading existing files | fixed in 0.10.5: repeated reads are no longer a stop condition, and the default 32,000-character prompt keeps a small multi-file set in context |
+| project rules are ignored | put them in `<root>/AIMODE.md`, `<root>/AGENTS.md`, or `~/.aimode/AGENTS.md`. They are clipped to the 32k prompt budget; `/status` shows context size. `.gitignore` filters discovery, so a file ignored there may not appear in the tree or `glob` |
 | `aimode` edit says the old text was not found | the file changed or the model quoted text that is not present; re-read the file and retry with exact current text |
 | `aimode` edit says the old text appears more than once | add surrounding context to `old` so the match is unique, or set `replaceAll: true` only when every occurrence should change |
 | `aimode` should not read or write outside the project | add `--workspace-only` (or set `AIMODE_WORKSPACE_ONLY=1`) to restrict reads, staged writes, and typed filesystem actions to the workspace |
-| `aimode` prompt is too large | attach fewer files, read a line range, or raise `--max-prompt-chars`; the direct route is URL-limited |
+| `aimode` prompt is too large | attach fewer files, read a line range, or raise `--max-prompt-chars` (default 32,000; the direct route is URL-limited) |
 | `aimode` shows only the start of a very large file | complete writes and reads are unlimited by default, but one prompt is not: the beginning is shown with a warning, and a line-range read replaces it in context. Use a targeted `edit` for a localized change; add `--max-file-chars` only if you want your own size guard |
 | `aimode` replies “no response available for this search” | Google returned its soft failure instead of an action; `aimode` retries the same step once. If it repeats, refresh `https://www.google.com` in the dedicated Chrome window and rerun |
 | `aimode` is asked what model it uses | answered locally, with no Google call: it sends prompts to Google AI Mode (add `--pro` for Pro) and does not run a local model |
