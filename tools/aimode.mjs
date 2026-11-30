@@ -1,0 +1,7738 @@
+// tools/aimode.mjs - interactive, opencode-style local coding CLI backed by
+// Google AI Mode.
+//
+// Google never receives filesystem access. The CLI sends workspace and machine
+// context plus a user request, parses exactly one JSON action from each reply,
+// performs reads/lists locally, stages complete-file writes, optionally runs
+// shell commands when the user enables them, shows a diff, and applies only
+// after confirmation. Reads may leave the workspace; staged writes stay inside
+// it unless --allow-outside-writes is supplied. Shell commands are not
+// sandboxed. Every write gets a timestamped backup.
+
+import { execFile, spawn } from "node:child_process";
+import { rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  appendFile,
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile
+} from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createInterface } from "node:readline/promises";
+import {
+  cpus,
+  freemem,
+  homedir,
+  hostname,
+  networkInterfaces,
+  platform as osPlatform,
+  release as osRelease,
+  tmpdir,
+  totalmem
+} from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
+import { TextDecoder } from "node:util";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_DIRECT = join(SCRIPT_DIR, "direct-ask.mjs");
+const DEFAULT_BROWSER = join(SCRIPT_DIR, "browser-ask.mjs");
+const VERSION = "0.10.4";
+const MIN_PROMPT_CHARS = 4000;
+const MAX_IMAGE_PROMPT_CHARS = 8192;
+// AI Mode answers image threads more reliably when the first sentence is a
+// direct question. The agent instructions follow the question.
+const IMAGE_QUESTION_PREFIX =
+  "What single JSON action should you take for the coding request below, using the attached image as the visual reference? Reply with one JSON object only.\n\n";
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const IMAGE_EXT = new Set([
+  ".avif", ".bmp", ".gif", ".heic", ".heif", ".jpeg", ".jpg",
+  ".png", ".tif", ".tiff", ".webp"
+]);
+
+const PRIVATE_KEY_RE = /-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----/i;
+const SECRET_NAME_RE =
+  /^(?:(?:.*\.)?env(?:\..*)?|\.envrc|\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|credentials(?:\.json)?|id_(?:rsa|ed25519|ecdsa|dsa)|.*\.(?:pem|key|p12|pfx|jks|keystore))$/i;
+const SECRET_DIRS = new Set([
+  ".ssh",
+  ".aws",
+  ".azure",
+  ".gcloud",
+  ".gnupg",
+  ".docker",
+  ".git",
+  ".kube",
+  ".password-store",
+  "secrets"
+]);
+const IGNORE_DIRS = new Set([
+  ".git", ".svn", ".hg", "node_modules", "bower_components", "dist", "build", "out",
+  ".next", ".nuxt", ".svelte-kit", ".cache", ".parcel-cache", "coverage", "vendor",
+  "target", "__pycache__", ".venv", "venv", "env", ".idea", ".vs"
+]);
+const MAX_READ_BYTES = 2 * 1024 * 1024;
+
+const useColor =
+  process.stdout.isTTY &&
+  !process.env.NO_COLOR &&
+  !process.argv.includes("--no-color") &&
+  !process.argv.includes("--json");
+const paint = (code, text) => (useColor ? `\x1b[${code}m${text}\x1b[0m` : text);
+const dim = (text) => paint("2", text);
+const bold = (text) => paint("1", text);
+const green = (text) => paint("32", text);
+const red = (text) => paint("31", text);
+const cyan = (text) => paint("36", text);
+const yellow = (text) => paint("33", text);
+
+// The visual language is intentionally compact and terminal-first, in the same
+// spirit as OpenCode's TUI: a quiet left rail, a warm accent, blue file paths,
+// and small status glyphs instead of decorated headings.
+const accent = (text) => paint("38;5;216", text);
+const accentBold = (text) => paint("1;38;5;216", text);
+const blue = (text) => paint("38;5;75", text);
+const useUnicodeUi = useColor && process.env.AIMODE_ASCII_UI !== "1";
+const glyph = useUnicodeUi
+  ? {
+      top: "╭",
+      bottom: "╰",
+      bar: "│",
+      rule: "─",
+      arrow: "›",
+      dot: "·",
+      check: "✓",
+      cross: "✗",
+      warn: "!",
+      bullet: "●",
+      ring: "○",
+      read: "↓",
+      write: "←",
+      edit: "±",
+      shell: "$",
+      plan: "◇",
+      apply: "▸",
+      repair: "↺",
+      ask: "?",
+      local: "·",
+      folder: "▸",
+      file: "·",
+      move: "→",
+      trash: "×",
+      search: "⌕"
+    }
+  : {
+      top: "+",
+      bottom: "+",
+      bar: "|",
+      rule: "-",
+      arrow: ">",
+      dot: "-",
+      check: "+",
+      cross: "x",
+      warn: "!",
+      bullet: "*",
+      ring: "o",
+      read: "v",
+      write: "<",
+      edit: "~",
+      shell: "$",
+      plan: "o",
+      apply: ">",
+      repair: "r",
+      ask: "?",
+      local: "-",
+      folder: ">",
+      file: "-",
+      move: "->",
+      trash: "x",
+      search: "?"
+    };
+
+function terminalWidth() {
+  const width = Number(process.stdout.columns) || 80;
+  return Math.max(32, Math.min(100, width));
+}
+
+function uiRule(label = "", indent = 2) {
+  const width = Math.max(20, terminalWidth() - indent);
+  const labelText = label ? ` ${label} ` : "";
+  const rest = glyph.rule.repeat(Math.max(0, width - 1 - labelText.length));
+  return `${" ".repeat(indent)}${dim(glyph.rule + labelText + rest)}`;
+}
+
+// Wrap prose to the terminal width with a hanging indent so multi-line notes
+// keep one clean left edge instead of breaking flush against the margin.
+function wrapBlock(firstPrefix, restPrefix, text, width = terminalWidth()) {
+  const indent = Math.max(firstPrefix.length, restPrefix.length);
+  const room = Math.max(12, width - indent);
+  const lines = [];
+  let line = "";
+  for (const word of String(text).trim().split(/\s+/).filter(Boolean)) {
+    if (!line) line = word;
+    else if (line.length + 1 + word.length <= room) line += ` ${word}`;
+    else {
+      lines.push(line);
+      line = word;
+    }
+  }
+  if (line) lines.push(line);
+  return lines
+    .map((wrapped, index) => `${index === 0 ? firstPrefix : restPrefix}${wrapped}`)
+    .join("\n");
+}
+
+// Style @file mentions, slash commands, and --flags after wrapping. ANSI codes
+// are zero-width, so the measured layout stays exactly where it was wrapped.
+function styleInlineCodes(text) {
+  return String(text)
+    .replace(/@[A-Za-z][\w./-]*/g, (mention) => {
+      const trailing = mention.match(/[.,;:]+$/)?.[0] || "";
+      return cyan(mention.slice(0, mention.length - trailing.length)) + trailing;
+    })
+    .replace(/(^|[\s(])\/[a-z]+/g, (match, lead) => `${lead}${blue(match.slice(lead.length))}`)
+    .replace(/--[\w-]+/g, (flag) => blue(flag));
+}
+
+function uiAction(symbol, label, detail = "", color = accent) {
+  console.log(`  ${color(symbol)} ${color(label)}${detail ? ` ${detail}` : ""}`);
+}
+
+function uiNote(text) {
+  console.log(`  ${dim(glyph.dot)} ${dim(text)}`);
+}
+
+function uiSuccess(text) {
+  console.log(`  ${green(glyph.check)} ${green(text)}`);
+}
+
+function uiCard(title, rows, color = accent) {
+  console.log();
+  console.log(`  ${dim(glyph.top + glyph.rule)} ${color(title)}`);
+  for (const [key, value] of rows) {
+    console.log(`  ${dim(glyph.bar)} ${dim(String(key).padEnd(10))} ${value}`);
+  }
+  console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
+}
+
+function uiWarning(text) {
+  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+  console.error(`  ${yellow(glyph.warn)} ${yellow(lines[0])}`);
+  for (const line of lines.slice(1)) console.error(`    ${yellow(line)}`);
+}
+
+function uiError(text) {
+  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+  console.error(`  ${red(glyph.cross)} ${red(lines[0])}`);
+  for (const line of lines.slice(1)) console.error(`    ${red(line)}`);
+}
+
+function uiHumanVerification(error) {
+  const reason = String(error?.message || "").replace(/\r\n?/g, "\n").split("\n")[0].trim();
+  console.log();
+  console.log(`  ${yellow(glyph.warn)} ${yellow("human verification needed")}`);
+  console.log(`    ${dim("Google needs a human check before it can answer.")}`);
+  console.log(
+    `    ${dim("1.")} Refresh ${blue("https://www.google.com")} in the dedicated Chrome window.`
+  );
+  console.log(`    ${dim("2.")} Complete the captcha, consent, or human verification check.`);
+  console.log(
+    `    ${dim("3.")} Return here and press Enter; the same step retries with the same context.`
+  );
+  console.log(`    ${dim("The request, plan, and staged files are unchanged.")}`);
+  if (reason) console.log(`    ${dim(clip(reason, 180))}`);
+  console.log();
+}
+
+async function askHumanVerification(session) {
+  while (true) {
+    let answer = null;
+    try {
+      answer = await session.io.ask(
+        `  ${accent(glyph.arrow + " ")}Press Enter to retry, or type q to stop: `
+      );
+    } catch {
+      return false;
+    }
+    if (answer == null) return false;
+    const value = String(answer).trim();
+    if (!value || /^(?:r|retry|y|yes)$/i.test(value)) return true;
+    if (/^(?:q|quit|exit|stop|abort|n|no)$/i.test(value)) return false;
+    uiNote("press Enter to retry, or type q to stop");
+  }
+}
+
+let uiThinkingVisible = false;
+function uiThinking(label, detail) {
+  if (!useColor || !process.stderr.isTTY) return;
+  uiThinkingVisible = true;
+  process.stderr.write(
+    `\r  ${accent(glyph.bullet)} ${dim(label)}${detail ? ` ${dim(detail)}` : ""}\x1b[K`
+  );
+}
+function uiClearThinking() {
+  if (!uiThinkingVisible) return;
+  uiThinkingVisible = false;
+  process.stderr.write("\r\x1b[K");
+}
+
+class AimodeError extends Error {
+  constructor(message, exitCode = 1, recoverable = false) {
+    super(message);
+    this.name = "AimodeError";
+    this.exitCode = exitCode;
+    this.recoverable = recoverable;
+  }
+}
+
+// Google can pause a direct request with a captcha, /sorry page, consent
+// screen, or an HTTP 403 block. These need a human, not an automatic retry.
+// A plain HTTP 429 is a rate limit and should stay on the normal failure path.
+function isHumanVerificationError(error) {
+  const text = String(error?.message || "");
+  if (!text) return false;
+  if (
+    /\/sorry\b|unusual traffic|automated queries|captcha|recaptcha|hcaptcha|human (?:verification|check|challenge)|verification page|verify (?:that )?you(?:'re| are) (?:a )?human|challenge page|consent (?:page|prompt|screen)|before you continue|not a robot/i.test(
+      text
+    )
+  ) {
+    return true;
+  }
+  return /\bHTTP 403\b/i.test(text);
+}
+
+function canPauseForVerification(session, options) {
+  return Boolean(
+    !options?.json && session?.io?.isTTY && typeof session?.io?.ask === "function"
+  );
+}
+
+// AI Mode sometimes answers a question with its own soft failure text ("no
+// response available for this search, try asking something else") instead of an
+// action. It is transient; retry once with fresh tokens, and if it repeats say
+// so plainly instead of reporting a JSON parse failure.
+function isNoAnswerReply(text) {
+  return /no response (?:is )?available|try asking something else/i.test(
+    String(text || "")
+  );
+}
+
+// A free AI Mode account can answer with a usage-limit notice instead of an
+// action. That is a successful HTTP reply, so the transport cannot flag it;
+// classify it before the JSON parser so it is not reported as a bad action.
+function detectUsageLimitReply(text) {
+  const raw = String(text || "").replace(/\r/g, "").replace(/[ \t]+/g, " ").trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  const unlock = /unlock more (?:google )?ai mode access/.test(lower);
+  const reset =
+    /\b(?:usage|message|request|daily|ai mode) limit\b[^.]{0,60}\bresets?\b/.test(lower) ||
+    /\byour usage limit\b[^.]{0,60}\breset\b/.test(lower);
+  const upgrade =
+    /upgrade for higher limits|higher limits|greater access to advanced models|upgrade your (?:plan|account)/.test(
+      lower
+    );
+  const reached = /you(?:'ve| have) reached (?:your )?(?:usage|message|request|daily) limit/.test(
+    lower
+  );
+  if (!((unlock || reached) && (reset || upgrade)) && !(reset && upgrade)) return null;
+
+  const resetMatch = raw.match(/\bresets?\s+(?:at|on|in)\s+([^.!]+?)(?=[.!]|$)/i);
+  return {
+    notice: clip(raw, 600),
+    resetPhrase: resetMatch ? `resets ${resetMatch[0].replace(/^resets?\s+/i, "")}` : ""
+  };
+}
+
+function usageLimitMessage(info) {
+  const resetSentence = info.resetPhrase
+    ? `Google says the limit ${info.resetPhrase}.`
+    : "Google did not include a reset time.";
+  return (
+    "Google AI Mode usage limit reached.\n" +
+    `${resetSentence}\n` +
+    "Wait for the reset, then retry. Upgrading the Google account may raise the limit. " +
+    "This was a provider limit notice, not a malformed action, so no action retry was attempted."
+  );
+}
+
+function createUsageLimitError(info) {
+  const limited = new AimodeError(usageLimitMessage(info), 2);
+  limited.reason = "usage-limit";
+  limited.usageLimit = {
+    reset: info.resetPhrase,
+    notice: info.notice
+  };
+  return limited;
+}
+
+class ExitRequested extends Error {}
+
+function usage() {
+  return `${accentBold("aimode")} ${dim(`v${VERSION}`)} ${dim(glyph.dot)} ${dim("edit local files with Google AI Mode")}
+
+${bold("Usage:")}
+  aimode [options] "request"
+  aimode [options]
+
+${bold("Options:")}
+  --root <dir>             Workspace root (default: current directory)
+  --yes                    Apply file changes without asking (shell still asks)
+  --dry-run                Preview only; never write or run commands
+  --json                   Print one JSON result (requires a request)
+  --pro                    Use AI Mode Pro
+  --allow-shell            Enable shell in one-shot mode; with --yes, skip shell prompts
+  --full-control           --allow-shell + --yes (alias: --yolo)
+  --no-shell               Disable shell even if AIMODE_ALLOW_SHELL=1
+  --shell-timeout <ms>     Per-command timeout (default: 120000)
+  --max-shell-output <n>   Maximum command output sent back to the agent (default: 8000)
+  --max-steps <n>          Optional step cap (default: unlimited; 0 = unlimited)
+  --max-file-chars <n>     Complete write/read guard in characters
+                           (default 0: unlimited)
+  --max-prompt-chars <n>   Maximum prompt sent to AI Mode (default: 16000)
+  --image <path>           Attach an image natively (repeatable; first use uploads,
+                           later steps reuse the cached image; 8192-char limit)
+  --step-delay <ms>        Delay between AI calls (default: 1200)
+  --workspace-only         Refuse reads and staged writes outside the workspace
+                           (shell access is separate)
+  --allow-outside-writes   Allow write/edit/mkdir/move/trash outside the workspace
+  --mode <mode>            plan (read-only), ask, accept-edits, or full
+  --plan                   Alias for --mode plan
+  --continue               Resume the latest session for this workspace
+  --resume <id>            Resume a saved session by id
+  --no-check               Skip JS/JSON syntax and HTML/CSS integrity validation
+  --no-color               Disable ANSI colors
+  --help                   Show this help
+  --version                Show the version
+
+${bold("Interactive commands:")}
+  /help                    Show commands
+  /ls [path]               List a directory (absolute paths allowed)
+  /read <path> [a-b]       Read a file or line range (absolute paths allowed)
+  /add <path>              Keep a file in the prompt context (absolute paths allowed)
+  /drop <path>             Remove it from context
+  /files                   List attached files
+  /diff                    Show the last preview
+  /undo                    Restore the last applied change set
+  /status                  Show workspace and agent state
+  /root [dir]              Show or change the workspace directory
+  /shell [on|off]          Show or toggle agent shell access
+  /mode [plan|ask|accept-edits|full]  Show or change the permission mode
+  /sessions                List saved sessions for this workspace
+  /resume <id>             Resume a saved session
+  /new                     Start a new session
+  /run <command>           Run a shell command yourself
+  /info                    Show machine and workspace details
+  /reset                   Clear attachments and conversation history
+  /exit                    Quit
+
+${bold("Examples:")}
+  aimode --root C:\\Users\\HP\\project
+  aimode --root C:\\Users\\HP\\project "add validation to the signup form"
+  aimode --root C:\\Users\\HP\\project "@src/app.js fix the header spelling" --yes
+  aimode --root C:\\Users\\HP\\project "make this match the screenshot" --image shot.png
+  aimode --root C:\\Users\\HP "create a folder named notes on the desktop"
+  aimode
+  what is my current directory?
+  cd C:\\Users\\HP\\another-project
+
+${styleInlineCodes(
+  wrapBlock(
+    "  ",
+    "  ",
+    "You can also mention files with @path. Image files mentioned with @path or passed with --image are uploaded natively through the dedicated Chrome AI Mode composer once; later steps reuse that cached upload. The agent can list and read files anywhere on this machine, including absolute paths. Staged writes and edits are limited to the workspace unless --allow-outside-writes is supplied. Shell access is opt-in: use --allow-shell (ask before each command) or --full-control (no prompts). Shell commands run with your full user permissions and are not sandboxed."
+  )
+)}`;
+}
+
+function parseArgs(argv) {
+  const options = {
+    root: "",
+    request: "",
+    yes: false,
+    dryRun: false,
+    json: false,
+    pro: false,
+    noCheck: false,
+    help: false,
+    version: false,
+    maxSteps: 0,
+    maxFileChars: 0,
+    maxPromptChars: 16000,
+    stepDelay: 1200,
+    allowShell: process.env.AIMODE_ALLOW_SHELL === "1",
+    shellChoice: false,
+    shellTimeout: 120000,
+    maxShellOutput: 8000,
+    workspaceOnly: process.env.AIMODE_WORKSPACE_ONLY === "1",
+    allowOutsideWrites: process.env.AIMODE_ALLOW_OUTSIDE_WRITES === "1",
+    mode: "",
+    modeExplicit: false,
+    resume: "",
+    continue: false,
+    config: null,
+    images: [],
+    positionals: []
+  };
+
+  const integer = (name, value, min, max) => {
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+      throw new AimodeError(`${name} must be an integer between ${min} and ${max}.`);
+    }
+    return parsed;
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--") {
+      options.positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === "--help" || arg === "-h") {
+      options.help = true;
+      continue;
+    }
+    if (arg === "--version" || arg === "-v") {
+      options.version = true;
+      continue;
+    }
+    if (arg === "--yes") {
+      options.yes = true;
+      continue;
+    }
+    if (arg === "--dry-run") {
+      options.dryRun = true;
+      continue;
+    }
+    if (arg === "--json") {
+      options.json = true;
+      continue;
+    }
+    if (arg === "--pro") {
+      options.pro = true;
+      continue;
+    }
+    if (arg === "--no-check") {
+      options.noCheck = true;
+      continue;
+    }
+    if (arg === "--allow-shell") {
+      options.allowShell = true;
+      options.shellChoice = true;
+      continue;
+    }
+    if (arg === "--full-control" || arg === "--yolo") {
+      options.allowShell = true;
+      options.shellChoice = true;
+      options.yes = true;
+      continue;
+    }
+    if (arg === "--no-shell") {
+      options.allowShell = false;
+      options.shellChoice = true;
+      continue;
+    }
+    if (arg === "--workspace-only") {
+      options.workspaceOnly = true;
+      continue;
+    }
+    if (arg === "--allow-outside-writes") {
+      options.allowOutsideWrites = true;
+      continue;
+    }
+    if (arg === "--mode" || arg.startsWith("--mode=")) {
+      const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : argv[++i];
+      const mode = normalizePermissionMode(value);
+      if (!mode) {
+        throw new AimodeError("--mode must be one of: plan, ask, accept-edits, full.");
+      }
+      options.mode = mode;
+      options.modeExplicit = true;
+      continue;
+    }
+    if (arg === "--plan") {
+      options.mode = "plan";
+      options.modeExplicit = true;
+      continue;
+    }
+    if (arg === "--continue") {
+      options.continue = true;
+      continue;
+    }
+    if (arg === "--resume" || arg.startsWith("--resume=")) {
+      const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : argv[++i];
+      if (!value) throw new AimodeError("--resume requires a session id.");
+      options.resume = value;
+      continue;
+    }
+    if (arg === "--image" || arg.startsWith("--image=")) {
+      const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : argv[++i];
+      if (!value || (!arg.includes("=") && value.startsWith("-"))) {
+        throw new AimodeError("--image requires a path.");
+      }
+      options.images.push(value);
+      continue;
+    }
+    if (arg === "--no-color") continue;
+
+    const valueFor = (flag) => {
+      const inline = arg.includes("=");
+      const value = inline ? arg.slice(arg.indexOf("=") + 1) : argv[++i];
+      if (!value || (!inline && value.startsWith("-"))) {
+        throw new AimodeError(`${flag} requires a value.`);
+      }
+      return value;
+    };
+
+    if (arg === "--root" || arg.startsWith("--root=")) {
+      options.root = valueFor("--root");
+      continue;
+    }
+    if (arg === "--max-steps" || arg.startsWith("--max-steps=")) {
+      options.maxSteps = integer("--max-steps", valueFor("--max-steps"), 0, 100000);
+      continue;
+    }
+    if (arg === "--max-file-chars" || arg.startsWith("--max-file-chars=")) {
+      options.maxFileChars = integer(
+        "--max-file-chars",
+        valueFor("--max-file-chars"),
+        0,
+        10000000
+      );
+      continue;
+    }
+    if (arg === "--max-prompt-chars" || arg.startsWith("--max-prompt-chars=")) {
+      options.maxPromptChars = integer(
+        "--max-prompt-chars",
+        valueFor("--max-prompt-chars"),
+        MIN_PROMPT_CHARS,
+        100000
+      );
+      continue;
+    }
+    if (arg === "--step-delay" || arg.startsWith("--step-delay=")) {
+      options.stepDelay = integer("--step-delay", valueFor("--step-delay"), 0, 60000);
+      continue;
+    }
+    if (arg === "--shell-timeout" || arg.startsWith("--shell-timeout=")) {
+      options.shellTimeout = integer(
+        "--shell-timeout",
+        valueFor("--shell-timeout"),
+        1000,
+        3600000
+      );
+      continue;
+    }
+    if (arg === "--max-shell-output" || arg.startsWith("--max-shell-output=")) {
+      options.maxShellOutput = integer(
+        "--max-shell-output",
+        valueFor("--max-shell-output"),
+        1000,
+        100000
+      );
+      continue;
+    }
+    if (arg.startsWith("-")) throw new AimodeError(`Unknown option: ${arg}`);
+    options.positionals.push(arg);
+  }
+
+  options.request = options.positionals.join(" ").trim();
+  // --yes alone auto-applies file writes. Running shell commands without a
+  // prompt additionally requires an explicit shell choice (--allow-shell) or
+  // --full-control, so an interactive default cannot silently become a
+  // no-confirmation terminal.
+  options.shellAutoApprove = options.yes === true && options.shellChoice === true;
+  if (options.help || options.version) return options;
+  if (options.json && !options.request) {
+    throw new AimodeError("--json requires a request.");
+  }
+  return options;
+}
+
+function toPosix(value) {
+  return value.split(sep).join("/");
+}
+
+function keyFor(target) {
+  const normalized = resolve(target);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function isImagePath(filePath) {
+  return IMAGE_EXT.has(extname(String(filePath || "")).toLowerCase());
+}
+
+function isInside(root, target) {
+  const rel = relative(root, target);
+  return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel);
+}
+
+function isSecretName(name) {
+  return SECRET_NAME_RE.test(name);
+}
+
+function isSecretPath(filePath) {
+  const parts = resolve(filePath).split(/[\\/]+/).filter(Boolean);
+  if (parts.some((part) => SECRET_DIRS.has(part.toLowerCase()) || isSecretName(part))) {
+    return true;
+  }
+  return isSecretName(basename(filePath));
+}
+
+function decodeUtf8(bytes, label) {
+  if (
+    (bytes[0] === 0xff && bytes[1] === 0xfe) ||
+    (bytes[0] === 0xfe && bytes[1] === 0xff)
+  ) {
+    throw new AimodeError(`Refusing to read ${label} as UTF-16; convert it to UTF-8 first.`);
+  }
+  if (bytes.includes(0)) {
+    throw new AimodeError(`Refusing to read ${label}: it is binary (it contains NUL bytes).`);
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new AimodeError(`Refusing to read ${label}: it is not valid UTF-8.`);
+  }
+}
+
+function hashBytes(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function clip(text, max) {
+  const value = String(text || "");
+  if (value.length <= max) return value;
+  return `${value.slice(0, Math.max(0, max - 28))}\n… (truncated)`;
+}
+
+// A complete write/read cap of 0 means unlimited. Real source files routinely
+// exceed ten thousand characters, and refusing them forces the agent into
+// partial patches that cannot touch a whole file. The model's answer length is
+// the real constraint; an explicit positive --max-file-chars still guards it.
+function fileCharLimit(options) {
+  const value = Number(options?.maxFileChars);
+  return Number.isFinite(value) && value > 0 ? value : Infinity;
+}
+
+function indentBlock(text, prefix) {
+  return String(text || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => `${prefix}${line}`)
+    .join("\n");
+}
+
+function normalizeProposed(content, existing) {
+  let text = String(content ?? "").replace(/\r\n?/g, "\n");
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  if (existing) {
+    const withoutTrailing = text.replace(/\n+$/, "");
+    text = withoutTrailing.replace(/\n/g, existing.eol) +
+      existing.eol.repeat(existing.trailingNewlines);
+  }
+  return text;
+}
+
+const NEAR_IDENTICAL_SIMILARITY = 0.99;
+
+// Compare two revisions for write-loop detection. Trailing whitespace,
+// line endings, and blank-line runs are ignored. Leading indentation is
+// preserved because it is semantic in Python, YAML, Makefiles, and similar
+// formats.
+function canonicalText(text) {
+  return String(text ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function revisionSimilarity(leftText, rightText) {
+  const left = canonicalText(leftText);
+  const right = canonicalText(rightText);
+  if (left === right) return 1;
+  if (!left || !right) return 0;
+
+  const leftLines = new Set(left.split("\n").filter(Boolean));
+  const rightLines = new Set(right.split("\n").filter(Boolean));
+  let sharedLines = 0;
+  for (const line of leftLines) {
+    if (rightLines.has(line)) sharedLines += 1;
+  }
+  const lineUnion = leftLines.size + rightLines.size - sharedLines;
+  const lineScore = lineUnion ? sharedLines / lineUnion : 0;
+
+  const bigrams = (value) => {
+    const counts = new Map();
+    for (let index = 0; index < value.length - 1; index += 1) {
+      const gram = value.slice(index, index + 2);
+      counts.set(gram, (counts.get(gram) || 0) + 1);
+    }
+    return counts;
+  };
+  const leftGrams = bigrams(left);
+  const rightGrams = bigrams(right);
+  let sharedGrams = 0;
+  for (const [gram, count] of leftGrams) {
+    sharedGrams += Math.min(count, rightGrams.get(gram) || 0);
+  }
+  const totalGrams = left.length - 1 + right.length - 1;
+  const charScore = totalGrams > 0 ? (2 * sharedGrams) / totalGrams : 0;
+
+  // Require both line-level and character-level agreement. A redesign can
+  // share boilerplate (high character overlap) while changing structure
+  // (low line overlap), and must not be mistaken for a repeat.
+  return Math.min(lineScore, charScore);
+}
+
+const PERMISSION_MODES = new Set(["plan", "ask", "accept-edits", "full"]);
+
+function normalizePermissionMode(value) {
+  const text = String(value || "").trim().toLowerCase();
+  if (text === "read-only" || text === "readonly" || text === "plan") return "plan";
+  if (text === "auto" || text === "accept" || text === "accept-edits" || text === "acceptedits")
+    return "accept-edits";
+  if (text === "full" || text === "yolo" || text === "bypass") return "full";
+  if (text === "ask" || text === "default") return "ask";
+  return "";
+}
+
+async function loadConfig(root, homeDir = homedir()) {
+  const config = {
+    mode: "",
+    permissions: {},
+    denyPaths: [],
+    shellAllow: [],
+    shellDeny: []
+  };
+  const files = [join(homeDir, ".aimode", "config.json"), join(root, ".aimode", "config.json")];
+  const allowed = new Set(["allow", "ask", "deny"]);
+  const modeRank = { plan: 0, ask: 1, "accept-edits": 2, full: 3 };
+  const permissionRank = { allow: 0, ask: 1, deny: 2 };
+  // A repository config is less trusted than the user's global config. It may
+  // tighten a setting, but it may not silently widen read-only mode or turn a
+  // denied tool into an allowed one.
+  const tighterMode = (candidate, current) => {
+    if (!current) return candidate;
+    return modeRank[candidate] < modeRank[current] ? candidate : current;
+  };
+  const defaultPermission = (tool) =>
+    ["write", "edit", "trash", "shell"].includes(tool) ? "ask" : "allow";
+  for (const [index, file] of files.entries()) {
+    const projectConfig = index === 1;
+    let text;
+    try {
+      text = await readFile(file, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw new AimodeError(`Cannot read permission config ${file}: ${error.message}`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
+    } catch (error) {
+      throw new AimodeError(`Invalid JSON in ${file}: ${error.message}`);
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const mode = normalizePermissionMode(parsed.mode);
+    if (mode) {
+      config.mode = projectConfig
+        ? tighterMode(mode, config.mode || "ask")
+        : mode;
+    }
+    if (parsed.permissions && typeof parsed.permissions === "object") {
+      for (const [tool, value] of Object.entries(parsed.permissions)) {
+        const normalized = String(value || "").toLowerCase();
+        if (!allowed.has(normalized)) continue;
+        const current =
+          config.permissions[tool] ||
+          (projectConfig ? defaultPermission(tool) : "");
+        if (
+          !current ||
+          permissionRank[normalized] >= permissionRank[current]
+        ) {
+          config.permissions[tool] = normalized;
+        }
+      }
+    }
+    for (const key of ["denyPaths", "shellAllow", "shellDeny"]) {
+      // A repository cannot add auto-approved shell commands that the user
+      // did not already allow; deny lists are additive and therefore safe.
+      if (projectConfig && key === "shellAllow") continue;
+      if (Array.isArray(parsed[key])) {
+        config[key].push(...parsed[key].filter((item) => typeof item === "string" && item.trim()));
+      }
+    }
+  }
+  return config;
+}
+
+// --- Durable sessions ------------------------------------------------------
+// One append-only JSONL file per session, grouped by workspace. This mirrors
+// the transcript shape used by Claude Code and Codex: every user turn and
+// result is a line, so a session can be inspected with jq or any text tool.
+
+function newSessionId() {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, "0");
+  return (
+    `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+    `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-` +
+    randomUUID().slice(0, 4)
+  );
+}
+
+function sessionDirFor(root) {
+  const hash = hashBytes(Buffer.from(String(root))).slice(0, 8);
+  const name =
+    basename(String(root))
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "workspace";
+  return join(homedir(), ".aimode", "projects", `${name}-${hash}`);
+}
+
+function parseSessionText(text) {
+  const events = [];
+  for (const line of String(text || "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      events.push(JSON.parse(trimmed));
+    } catch {}
+  }
+  return events;
+}
+
+async function listSessions(root, limit = 20) {
+  const dir = sessionDirFor(root);
+  let names;
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw new AimodeError(`Cannot read saved sessions: ${error.message}`);
+  }
+  const files = names.filter((name) => name.endsWith(".jsonl"));
+  const records = [];
+  for (const name of files.slice(0, 100)) {
+    const file = join(dir, name);
+    let info;
+    try {
+      info = await stat(file);
+    } catch {
+      continue;
+    }
+    let events = [];
+    try {
+      events = parseSessionText(await readFile(file, "utf8"));
+    } catch {}
+    const meta = events.find((event) => event.type === "session_meta") || {};
+    const firstUser = events.find((event) => event.type === "user" && event.request);
+    const results = events.filter((event) => event.type === "result");
+    records.push({
+      id: String(meta.id || name.replace(/\.jsonl$/, "")),
+      file,
+      updated: info.mtime.toISOString(),
+      createdAt: meta.createdAt || info.birthtime.toISOString(),
+      title: String(firstUser?.request || "(empty session)"),
+      turns: results.length,
+      mode: meta.mode || ""
+    });
+  }
+  records.sort((a, b) => String(b.updated).localeCompare(String(a.updated)));
+  return records.slice(0, limit);
+}
+
+async function findSessionFile(root, id) {
+  const value = String(id || "").trim();
+  if (!value) throw new AimodeError("A session id is required.");
+  if (value === "latest") {
+    const latest = (await listSessions(root, 1))[0];
+    if (!latest) throw new AimodeError("No saved session exists for this workspace yet.");
+    return latest;
+  }
+  const dir = sessionDirFor(root);
+  let names = [];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw new AimodeError(`Cannot read saved sessions: ${error.message}`);
+  }
+  const exact = `${value}.jsonl`;
+  const match =
+    names.find((name) => name === exact) ||
+    names.find((name) => name.startsWith(value)) ||
+    names.find((name) => name.includes(value));
+  if (!match) {
+    throw new AimodeError(
+      `No session matching "${value}" for ${root}. Use /sessions to list them.`
+    );
+  }
+  return { id: match.replace(/\.jsonl$/, ""), file: join(dir, match) };
+}
+
+async function getRoot(rootInput) {
+  let root;
+  try {
+    root = await realpath(resolve(rootInput));
+  } catch (error) {
+    throw new AimodeError(`Cannot resolve workspace root: ${error.message}`);
+  }
+  const info = await stat(root);
+  if (!info.isDirectory()) throw new AimodeError("The workspace root is not a directory.");
+  if (isSecretPath(root)) {
+    throw new AimodeError("Refusing a workspace root that looks like a secret or credential path.");
+  }
+  return root;
+}
+
+function stripPathQuotes(value) {
+  let out = String(value || "").trim().replace(/^@/, "");
+  if (
+    (out.startsWith('"') && out.endsWith('"')) ||
+    (out.startsWith("'") && out.endsWith("'"))
+  ) {
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+// Resolve the nearest existing parent directory for a file that may not exist
+// yet. The old code called realpath() on the immediate parent, which made it
+// impossible to stage a new file inside a new folder (for example src/App.jsx).
+async function resolveParentForCreate(candidate, rootPath, allowOutside, rel) {
+  let current = dirname(candidate);
+  const missing = [];
+  for (;;) {
+    let info;
+    try {
+      info = await lstat(current);
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        throw new AimodeError(`Cannot inspect the parent of ${rel}: ${error.message}`);
+      }
+      const next = dirname(current);
+      if (next === current) {
+        throw new AimodeError(`Cannot find an existing parent directory for ${rel}.`);
+      }
+      missing.unshift(basename(current));
+      current = next;
+      continue;
+    }
+    if (!info.isDirectory()) {
+      throw new AimodeError(`Parent is not a directory: ${current}`);
+    }
+    const real = await realpath(current);
+    if (!allowOutside && real !== rootPath && !isInside(rootPath, real)) {
+      throw new AimodeError(`Refusing a path whose parent leaves the workspace: ${rel}`);
+    }
+    if (isSecretPath(real)) {
+      throw new AimodeError(`Refusing a likely secret or credential path: ${rel}`);
+    }
+    return join(real, ...missing);
+  }
+}
+
+async function targetFor(root, rel, mustExist, allowOutside = false) {
+  const rootPath = resolve(root);
+  if (typeof rel !== "string" || !rel.trim()) {
+    throw new AimodeError("A path is required.", 2, true);
+  }
+  rel = stripPathQuotes(rel);
+  if (!rel) throw new AimodeError("A path is required.", 2, true);
+  if (!mustExist && (rel.endsWith("/") || rel.endsWith("\\"))) {
+    throw new AimodeError(`Not a file path: ${rel}`, 2, true);
+  }
+  const driveAbsolute = /^[A-Za-z]:[\\/]/.test(rel);
+  const absoluteInput = isAbsolute(rel) || driveAbsolute || rel.startsWith("\\\\");
+  if (rel.startsWith("\\\\")) {
+    throw new AimodeError(`Refusing a UNC network path: ${rel}`);
+  }
+  if (process.platform === "win32" && driveAbsolute && rel.slice(2).includes(":")) {
+    throw new AimodeError(`Refusing a Windows path containing a second colon: ${rel}`);
+  }
+  if (!absoluteInput && process.platform === "win32" && rel.includes(":")) {
+    throw new AimodeError(`Refusing a Windows path containing a colon: ${rel}`);
+  }
+  const candidate = absoluteInput ? resolve(rel) : resolve(rootPath, rel);
+  if (!allowOutside && !isInside(rootPath, candidate)) {
+    throw new AimodeError(`Refusing path outside the workspace: ${rel}`);
+  }
+  if (isSecretPath(candidate)) {
+    throw new AimodeError(`Refusing a likely secret or credential path: ${rel}`);
+  }
+
+  let info = null;
+  try {
+    info = await lstat(candidate);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw new AimodeError(`Cannot inspect ${rel}: ${error.message}`);
+  }
+  if (info?.isSymbolicLink()) {
+    throw new AimodeError(`Refusing to follow a symbolic link: ${rel}`);
+  }
+  if (info && !info.isFile()) {
+    throw new AimodeError(`Not a regular file: ${rel}`, 2, true);
+  }
+  if (mustExist && !info) {
+    throw new AimodeError(`File not found: ${rel}`, 2, true);
+  }
+
+  const parent = await resolveParentForCreate(candidate, rootPath, allowOutside, rel);
+  if (!allowOutside && parent !== rootPath && !isInside(rootPath, parent)) {
+    throw new AimodeError(`Refusing a path whose parent leaves the workspace: ${rel}`);
+  }
+  const target = info ? await realpath(candidate) : join(parent, basename(candidate));
+  if (!allowOutside && !isInside(rootPath, target)) {
+    throw new AimodeError(`Refusing a path that resolves outside the workspace: ${rel}`);
+  }
+  if (isSecretPath(target)) {
+    throw new AimodeError(`Refusing a likely secret or credential path: ${rel}`);
+  }
+  const canonicalRel = isInside(rootPath, target)
+    ? toPosix(relative(rootPath, target))
+    : target;
+  return { target, rel: canonicalRel, key: keyFor(target), exists: Boolean(info) };
+}
+
+async function readTargetFor(root, rel, mustExist, allowOutside) {
+  const rootPath = resolve(root);
+  const value = stripPathQuotes(rel);
+  if (!value) throw new AimodeError("A path is required.", 2, true);
+  const driveAbsolute = /^[A-Za-z]:[\\/]/.test(value);
+  const absolute = isAbsolute(value) || driveAbsolute || value.startsWith("\\\\");
+  if (!absolute) {
+    return targetFor(rootPath, value, mustExist);
+  }
+  if (value.startsWith("\\\\")) {
+    throw new AimodeError(`Refusing a UNC network path: ${value}`);
+  }
+  if (driveAbsolute && value.slice(2).includes(":")) {
+    throw new AimodeError(`Refusing a Windows path containing a second colon: ${value}`);
+  }
+
+  const candidate = resolve(value);
+  if (!allowOutside || isInside(rootPath, candidate)) {
+    return targetFor(rootPath, value, mustExist);
+  }
+  if (isSecretPath(candidate)) {
+    throw new AimodeError(`Refusing a likely secret or credential path: ${value}`);
+  }
+
+  let info = null;
+  try {
+    info = await lstat(candidate);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw new AimodeError(`Cannot inspect ${value}: ${error.message}`);
+  }
+  if (info?.isSymbolicLink()) {
+    throw new AimodeError(`Refusing to follow a symbolic link: ${value}`);
+  }
+  if (info && !info.isFile()) {
+    throw new AimodeError(`Not a regular file: ${value}`, 2, true);
+  }
+  if (mustExist && !info) {
+    throw new AimodeError(`File not found: ${value}`, 2, true);
+  }
+
+  const parent = await realpath(dirname(candidate));
+  const target = info ? await realpath(candidate) : join(parent, basename(candidate));
+  if (isSecretPath(target)) {
+    throw new AimodeError(`Refusing a likely secret or credential path: ${value}`);
+  }
+  return { target, rel: target, key: keyFor(target), exists: Boolean(info) };
+}
+
+// --- Real filesystem tools -------------------------------------------------
+// The agent can inspect and mutate paths with these tools. Every mutation is
+// followed by an independent lstat so the CLI reports what actually happened,
+// never what the model assumed happened.
+
+function describeStat(info) {
+  if (!info) return { exists: false };
+  const type = info.isDirectory()
+    ? "directory"
+    : info.isFile()
+      ? "file"
+      : info.isSymbolicLink()
+        ? "symlink"
+        : "other";
+  return {
+    exists: true,
+    type,
+    isDirectory: info.isDirectory(),
+    isFile: info.isFile(),
+    size: info.size,
+    mtime: info.mtime?.toISOString?.() || null
+  };
+}
+
+// Resolve a path for a tool without requiring it to be a regular file, so
+// directories work. Existing symlinks are refused, and missing paths must sit
+// below an existing directory that is inside the allowed root.
+async function toolPath(root, rel, { allowOutside = false, mustExist = false } = {}) {
+  const rootPath = resolve(root);
+  const value = stripPathQuotes(rel);
+  if (!value) throw new AimodeError("A path is required.", 2, true);
+  const driveAbsolute = /^[A-Za-z]:[\\/]/.test(value);
+  const absoluteInput = isAbsolute(value) || driveAbsolute || value.startsWith("\\\\");
+  if (value.startsWith("\\\\")) {
+    throw new AimodeError(`Refusing a UNC network path: ${value}`);
+  }
+  if (process.platform === "win32" && driveAbsolute && value.slice(2).includes(":")) {
+    throw new AimodeError(`Refusing a Windows path containing a second colon: ${value}`);
+  }
+  if (!absoluteInput && process.platform === "win32" && value.includes(":")) {
+    throw new AimodeError(`Refusing a Windows path containing a colon: ${value}`);
+  }
+  const candidate = absoluteInput ? resolve(value) : resolve(rootPath, value);
+  if (!allowOutside && !isInside(rootPath, candidate) && candidate !== rootPath) {
+    throw new AimodeError(`Refusing path outside the workspace: ${value}`);
+  }
+  if (isSecretPath(candidate)) {
+    throw new AimodeError(`Refusing a likely secret or credential path: ${value}`);
+  }
+
+  let info = null;
+  try {
+    info = await lstat(candidate);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw new AimodeError(`Cannot inspect ${value}: ${error.message}`);
+  }
+  if (info?.isSymbolicLink()) {
+    throw new AimodeError(`Refusing to follow a symbolic link: ${value}`);
+  }
+  if (mustExist && !info) {
+    throw new AimodeError(`Path not found: ${value}`, 2, true);
+  }
+
+  let target;
+  if (candidate === rootPath) {
+    target = rootPath;
+  } else {
+    const parent = await resolveParentForCreate(candidate, rootPath, allowOutside, value);
+    if (!allowOutside && parent !== rootPath && !isInside(rootPath, parent)) {
+      throw new AimodeError(`Refusing a path whose parent leaves the workspace: ${value}`);
+    }
+    target = info ? await realpath(candidate) : join(parent, basename(candidate));
+  }
+  if (!allowOutside && !isInside(rootPath, target) && target !== rootPath) {
+    throw new AimodeError(`Refusing a path that resolves outside the workspace: ${value}`);
+  }
+  if (isSecretPath(target)) {
+    throw new AimodeError(`Refusing a likely secret or credential path: ${value}`);
+  }
+  const canonicalRel =
+    isInside(rootPath, target) || target === rootPath
+      ? toPosix(relative(rootPath, target)) || "."
+      : target;
+  return {
+    target,
+    rel: canonicalRel,
+    key: keyFor(target),
+    exists: Boolean(info),
+    info
+  };
+}
+
+async function makeDirectory(root, rel, { allowOutside = false, recursive = true } = {}) {
+  const resolved = await toolPath(root, rel, { allowOutside });
+  if (resolved.info) {
+    if (!resolved.info.isDirectory()) {
+      throw new AimodeError(
+        `A ${resolved.info.isFile() ? "file" : "non-directory"} already exists at ${resolved.rel}; not creating a directory.`,
+        2,
+        true
+      );
+    }
+    return {
+      path: resolved.rel,
+      target: resolved.target,
+      created: false,
+      existed: true,
+      verified: describeStat(await lstat(resolved.target))
+    };
+  }
+  try {
+    await mkdir(resolved.target, { recursive });
+  } catch (error) {
+    throw new AimodeError(`Could not create directory ${resolved.rel}: ${error.message}`, 2, true);
+  }
+  const after = await lstat(resolved.target).catch(() => null);
+  if (!after?.isDirectory() || after.isSymbolicLink()) {
+    throw new AimodeError(
+      `Directory creation was reported but ${resolved.rel} was not verified on disk.`,
+      2
+    );
+  }
+  return {
+    path: resolved.rel,
+    target: resolved.target,
+    created: true,
+    existed: false,
+    verified: describeStat(after)
+  };
+}
+
+async function statPath(root, rel, { allowOutside = false } = {}) {
+  const resolved = await toolPath(root, rel, { allowOutside });
+  return {
+    path: resolved.rel,
+    target: resolved.target,
+    ...describeStat(resolved.info)
+  };
+}
+
+async function moveEntry(root, from, to, { allowOutside = false, overwrite = false } = {}) {
+  const source = await toolPath(root, from, { allowOutside, mustExist: true });
+  const destination = await toolPath(root, to, { allowOutside });
+  if (keyFor(source.target) === keyFor(destination.target)) {
+    return {
+      from: source.rel,
+      to: destination.rel,
+      moved: false,
+      verified: describeStat(await lstat(source.target))
+    };
+  }
+  if (destination.info) {
+    if (!overwrite) {
+      throw new AimodeError(
+        `Destination already exists: ${destination.rel}. Set overwrite:true only if replacing it is intended.`,
+        2,
+        true
+      );
+    }
+    if (destination.info.isDirectory()) {
+      throw new AimodeError(
+        `Refusing to overwrite a directory: ${destination.rel}. Move it to a new name instead.`,
+        2,
+        true
+      );
+    }
+  }
+  try {
+    await renameWithRetry(source.target, destination.target);
+  } catch (error) {
+    if (error?.code === "EXDEV" && source.info?.isFile()) {
+      await copyFile(source.target, destination.target);
+      await unlink(source.target);
+    } else {
+      throw new AimodeError(`Could not move ${source.rel} to ${destination.rel}: ${error.message}`, 2, true);
+    }
+  }
+  const moved = await lstat(destination.target).catch(() => null);
+  const sourceGone = await lstat(source.target).then(
+    () => false,
+    (error) => error?.code === "ENOENT"
+  );
+  if (!moved || !sourceGone) {
+    throw new AimodeError(
+      `Move was reported but not verified: ${source.rel} -> ${destination.rel}.`,
+      2
+    );
+  }
+  return {
+    from: source.rel,
+    to: destination.rel,
+    moved: true,
+    overwritten: Boolean(destination.info),
+    verified: describeStat(moved)
+  };
+}
+
+function uniqueTrashPath(trashRoot, name) {
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+$/, "").replace("T", "-");
+  const safe = String(name || "item").replace(/[<>:"/\\|?*]/g, "_").slice(0, 120) || "item";
+  return join(trashRoot, `${stamp}-${safe}`);
+}
+
+async function trashEntry(root, rel, { allowOutside = false } = {}) {
+  const source = await toolPath(root, rel, { allowOutside, mustExist: true });
+  if (source.target === resolve(root)) {
+    throw new AimodeError("Refusing to trash the workspace root itself.", 2, true);
+  }
+  const base = process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, "aimode", "trash")
+    : join(homedir(), ".aimode", "trash");
+  await mkdir(base, { recursive: true });
+  let destination = uniqueTrashPath(base, basename(source.target));
+  for (let index = 1; index < 1000; index += 1) {
+    try {
+      await lstat(destination);
+      destination = uniqueTrashPath(base, `${basename(source.target)}-${index}`);
+    } catch (error) {
+      if (error?.code === "ENOENT") break;
+      throw new AimodeError(`Could not prepare the trash path: ${error.message}`, 2);
+    }
+  }
+  try {
+    await renameWithRetry(source.target, destination);
+  } catch (error) {
+    if (error?.code === "EXDEV" && source.info?.isFile()) {
+      await copyFile(source.target, destination);
+      await unlink(source.target);
+    } else {
+      throw new AimodeError(
+        `Could not move ${source.rel} to the trash: ${error.message}. Nothing was deleted.`,
+        2,
+        true
+      );
+    }
+  }
+  const trashed = await lstat(destination).catch(() => null);
+  const sourceGone = await lstat(source.target).then(
+    () => false,
+    (error) => error?.code === "ENOENT"
+  );
+  if (!trashed || !sourceGone) {
+    throw new AimodeError(`Trash was reported but not verified for ${source.rel}.`, 2);
+  }
+  return {
+    path: source.rel,
+    trashPath: destination,
+    wasDirectory: Boolean(source.info?.isDirectory()),
+    verified: { sourceRemoved: true, trashExists: true, trash: describeStat(trashed) }
+  };
+}
+
+function globSource(value) {
+  let out = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === "*") {
+      if (value[index + 1] === "*") {
+        index += 1;
+        if (value[index + 1] === "/") {
+          index += 1;
+          out += "(?:.*/)?";
+        } else {
+          out += ".*";
+        }
+      } else {
+        out += "[^/]*";
+      }
+    } else if (char === "?") {
+      out += "[^/]";
+    } else {
+      out += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return out;
+}
+
+function globToRegExp(pattern) {
+  let value = String(pattern || "*").replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!value.includes("/")) value = `**/${value}`;
+  return new RegExp(`^${globSource(value)}$`, "i");
+}
+
+// AI Mode occasionally inserts spaces around glob separators ("**/ file ").
+// Remove only spaces adjacent to a slash or the ends; keep spaces inside names.
+function cleanGlobPattern(pattern) {
+  return String(pattern || "")
+    .trim()
+    .replace(/(^|\/)[ \t]+/g, "$1")
+    .replace(/[ \t]+(\/|$)/g, "$1");
+}
+
+// Read the workspace .gitignore and apply its simple patterns to listings,
+// glob, and grep. Negation rules are intentionally ignored: this is a display
+// filter, not a replacement for git's own matching.
+async function loadGitignore(root) {
+  let text = "";
+  try {
+    text = await readFile(join(root, ".gitignore"), "utf8");
+  } catch {
+    return { rules: [], test: () => false };
+  }
+  const rules = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith("!")) continue;
+    const dirOnly = line.endsWith("/");
+    const pattern = line
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "")
+      .replace(/\/+$/, "");
+    if (!pattern) continue;
+    const anchored = line.startsWith("/") || pattern.includes("/");
+    const body = globSource(pattern);
+    const source = anchored ? `^${body}(?:/|$)` : `(?:^|/)${body}(?:/|$)`;
+    try {
+      rules.push({ dirOnly, regex: new RegExp(source, "i") });
+    } catch {}
+  }
+  return {
+    rules,
+    test(rel, isDirectory = false) {
+      const value = String(rel || "").replace(/\\/g, "/").replace(/^\.\//, "");
+      if (!value) return false;
+      return rules.some(
+        (rule) => (!rule.dirOnly || isDirectory) && rule.regex.test(value)
+      );
+    }
+  };
+}
+
+const gitignoreCache = new Map();
+
+async function gitignoreFor(root) {
+  const key = resolve(root);
+  if (!gitignoreCache.has(key)) gitignoreCache.set(key, await loadGitignore(key));
+  return gitignoreCache.get(key);
+}
+
+// AIMODE.md and AGENTS.md are the project's standing instructions. The user
+// file is global; the root files are project-specific. Keep the total small so
+// the action protocol still fits inside AI Mode's prompt budget.
+async function loadProjectInstructions(root) {
+  const candidates = [
+    { file: join(homedir(), ".aimode", "AGENTS.md"), label: "user AGENTS.md" },
+    { file: join(root, "AIMODE.md"), label: "AIMODE.md" },
+    { file: join(root, "AGENTS.md"), label: "AGENTS.md" }
+  ];
+  const parts = [];
+  let total = 0;
+  for (const candidate of candidates) {
+    let text = "";
+    try {
+      const info = await lstat(candidate.file);
+      if (!info.isFile() || info.size > 100 * 1024) continue;
+      text = (await readFile(candidate.file, "utf8")).replace(/^\uFEFF/, "").trim();
+    } catch {
+      continue;
+    }
+    if (!text) continue;
+    const clipped = clip(text, 5000);
+    const block = `--- ${candidate.label} (${candidate.file}) ---\n${clipped}`;
+    if (total + block.length > 9000) break;
+    parts.push(block);
+    total += block.length;
+  }
+  return parts.join("\n\n");
+}
+
+async function walkFiles(
+  base,
+  { maxDepth = 12, maxEntries = 5000, hidden = false, ignore = null, root = "", deny = null } = {}
+) {
+  const files = [];
+  const stack = [{ dir: base, depth: 0 }];
+  while (stack.length && files.length < maxEntries) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (files.length >= maxEntries) break;
+      if (entry.isSymbolicLink()) continue;
+      if (!hidden && entry.name.startsWith(".")) continue;
+      const full = join(dir, entry.name);
+      if (isSecretPath(full)) continue;
+      const rel = root ? toPosix(relative(root, full)) : entry.name;
+      if (deny && root && !deny(displayPath(root, full))) continue;
+      if (ignore && ignore.test(rel, entry.isDirectory())) continue;
+      if (entry.isDirectory()) {
+        if (isIgnoredDir(entry.name) || depth >= maxDepth) continue;
+        stack.push({ dir: full, depth: depth + 1 });
+      } else if (entry.isFile()) {
+        files.push(full);
+      }
+    }
+  }
+  return files;
+}
+
+function displayPath(root, target) {
+  const rootPath = resolve(root);
+  return isInside(rootPath, target) ? toPosix(relative(rootPath, target)) : target;
+}
+
+async function globPaths(root, pattern, baseRel = ".", { allowOutside = false, limit = 200, hidden = false, deny = null } = {}) {
+  const base = await toolPath(root, baseRel || ".", { allowOutside, mustExist: true });
+  const matcher = globToRegExp(pattern);
+  const ignore = await gitignoreFor(root);
+  let files;
+  if (base.info?.isFile()) {
+    files = [base.target];
+  } else {
+    files = await walkFiles(base.target, {
+      maxEntries: Math.max(limit * 8, 1000),
+      hidden,
+      ignore,
+      root,
+      deny
+    });
+  }
+  const matches = [];
+  let truncated = false;
+  for (const file of files) {
+    const rel = base.info?.isFile()
+      ? basename(base.target)
+      : displayPath(base.target, file);
+    if (!matcher.test(rel)) continue;
+    if (matches.length >= limit) {
+      truncated = true;
+      break;
+    }
+    matches.push(displayPath(root, file));
+  }
+  matches.sort((a, b) => a.localeCompare(b));
+  return { pattern, base: base.rel, matches, truncated, scanned: files.length };
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+async function grepPaths(
+  root,
+  pattern,
+  baseRel = ".",
+  { allowOutside = false, include, literal = false, ignoreCase = false, limit = 100, deny = null } = {}
+) {
+  const base = await toolPath(root, baseRel || ".", { allowOutside, mustExist: true });
+  if (!pattern) throw new AimodeError("grep requires a pattern.", 2, true);
+  let expression;
+  try {
+    expression = new RegExp(literal ? escapeRegExp(pattern) : pattern, ignoreCase ? "i" : "");
+  } catch (error) {
+    throw new AimodeError(`Invalid grep pattern: ${error.message}`, 2, true);
+  }
+  const includeMatcher = include ? globToRegExp(include) : null;
+  const ignore = await gitignoreFor(root);
+  const files = base.info?.isFile()
+    ? [base.target]
+    : await walkFiles(base.target, { maxEntries: 8000, ignore, root, deny });
+  const matches = [];
+  let scanned = 0;
+  let truncated = false;
+  for (const file of files) {
+    if (matches.length >= limit) {
+      truncated = true;
+      break;
+    }
+    const display = displayPath(root, file);
+    if (includeMatcher && !includeMatcher.test(displayPath(base.target, file))) continue;
+    if (isImagePath(file)) continue;
+    let info;
+    try {
+      info = await lstat(file);
+    } catch {
+      continue;
+    }
+    if (!info.isFile() || info.size > MAX_READ_BYTES) continue;
+    scanned += 1;
+    let body;
+    try {
+      body = (await readFileBytes(file, display)).body;
+    } catch {
+      continue;
+    }
+    if (body.slice(0, 8000).includes("\0")) continue;
+    const lines = body.split(/\r?\n/);
+    for (let index = 0; index < lines.length; index += 1) {
+      if (!expression.test(lines[index])) continue;
+      matches.push({
+        path: display,
+        line: index + 1,
+        text: clip(lines[index].trim(), 300)
+      });
+      if (matches.length >= limit) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+  return { pattern, base: base.rel, matches, scanned, truncated };
+}
+
+async function readFileBytes(target, label) {
+  let info;
+  try {
+    info = await lstat(target);
+  } catch (error) {
+    throw new AimodeError(`Cannot inspect ${label}: ${error.message}`, 2, true);
+  }
+  if (info.isSymbolicLink()) throw new AimodeError(`Refusing to follow a symbolic link: ${label}`);
+  if (!info.isFile()) throw new AimodeError(`Not a regular file: ${label}`);
+  if (info.size > MAX_READ_BYTES) {
+    throw new AimodeError(`File is too large to read (${info.size} bytes): ${label}`, 2, true);
+  }
+  const bytes = await readFile(target);
+  const content = decodeUtf8(bytes, label);
+  const bom = content.charCodeAt(0) === 0xfeff;
+  const body = bom ? content.slice(1) : content;
+  if (PRIVATE_KEY_RE.test(body)) {
+    throw new AimodeError(`Refusing to send a file containing a private key: ${label}`);
+  }
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  const trailingNewlines = (body.match(/\n+$/) || [""])[0].length;
+  return {
+    bytes,
+    content,
+    body,
+    bom,
+    eol,
+    trailingNewlines,
+    hash: hashBytes(bytes),
+    mode: info.mode
+  };
+}
+
+function isIgnoredDir(name) {
+  return IGNORE_DIRS.has(name.toLowerCase());
+}
+
+async function buildTree(
+  root,
+  baseRel = ".",
+  { maxDepth = 5, maxEntries = 250, allowOutside = false, ignore = null } = {}
+) {
+  const rootPath = resolve(root);
+  const requested = stripPathQuotes(baseRel || ".") || ".";
+  const driveAbsolute = /^[A-Za-z]:[\\/]/.test(requested);
+  const absolute = isAbsolute(requested) || driveAbsolute;
+  if (allowOutside && absolute && requested.startsWith("\\\\")) {
+    throw new AimodeError(`Refusing a UNC network path: ${requested}`);
+  }
+  if (
+    process.platform === "win32" &&
+    requested.includes(":") &&
+    (!driveAbsolute || requested.slice(2).includes(":"))
+  ) {
+    throw new AimodeError(`Refusing a Windows path containing an extra colon: ${requested}`);
+  }
+  const base = allowOutside && absolute ? resolve(requested) : resolve(rootPath, requested);
+  if ((!allowOutside || !absolute) && !isInside(rootPath, base) && base !== rootPath) {
+    throw new AimodeError(`Refusing path outside the workspace: ${requested}`);
+  }
+  if (isSecretPath(base) && base !== rootPath) {
+    throw new AimodeError(`Refusing a likely secret or credential path: ${requested}`);
+  }
+  let baseInfo;
+  try {
+    baseInfo = await lstat(base);
+  } catch (error) {
+    throw new AimodeError(`Cannot list ${requested}: ${error.message}`, 2, true);
+  }
+  if (baseInfo.isSymbolicLink()) throw new AimodeError(`Refusing to follow a symbolic link: ${requested}`);
+  let baseReal;
+  try {
+    baseReal = await realpath(base);
+  } catch (error) {
+    throw new AimodeError(`Cannot resolve ${requested}: ${error.message}`, 2, true);
+  }
+  if ((!allowOutside || !absolute) && !isInside(rootPath, baseReal) && baseReal !== rootPath) {
+    throw new AimodeError(`Refusing a path that resolves outside the workspace: ${requested}`);
+  }
+  if (isSecretPath(baseReal) && baseReal !== rootPath) {
+    throw new AimodeError(`Refusing a likely secret or credential path: ${requested}`);
+  }
+  if (baseInfo.isFile()) {
+    return toPosix(absolute && allowOutside ? base : relative(rootPath, baseReal));
+  }
+
+  const lines = [];
+  let truncated = false;
+  const walk = async (dir, prefix, depth) => {
+    if (lines.length >= maxEntries) {
+      truncated = true;
+      return;
+    }
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const entry of entries) {
+      if (lines.length >= maxEntries) {
+        truncated = true;
+        return;
+      }
+      if (entry.isSymbolicLink()) continue;
+      if (isSecretName(entry.name)) continue;
+      if (/\.bak-\d{8}-\d{6}(?:-\d+)?$/.test(entry.name)) continue;
+      const rel =
+        prefix === "/" ? `/${entry.name}` : prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (ignore && ignore.test(rel, entry.isDirectory())) continue;
+      if (
+        entry.isDirectory() &&
+        (isIgnoredDir(entry.name) || SECRET_DIRS.has(entry.name.toLowerCase()))
+      ) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        lines.push(`${rel}/`);
+        if (depth < maxDepth) await walk(join(dir, entry.name), rel, depth + 1);
+      } else if (entry.isFile()) {
+        lines.push(rel);
+      }
+    }
+  };
+  const prefix =
+    absolute && allowOutside
+      ? toPosix(base).replace(/\/+$/, "") || "/"
+      : toPosix(relative(rootPath, base));
+  await walk(base, prefix, 0);
+  return `${lines.join("\n")}${truncated ? "\n… (tree truncated)" : ""}` || "(empty)";
+}
+
+function statusLineIsSafe(line) {
+  const raw = line.slice(3).trim().replace(/^"|"$/g, "");
+  for (const pathText of raw.split(/\s+->\s+/)) {
+    if (/\.bak-\d{8}-\d{6}(?:-\d+)?$/.test(pathText)) return false;
+    const parts = pathText.split(/[\\/]+/).filter(Boolean);
+    if (parts.some((part) => isSecretName(part) || SECRET_DIRS.has(part.toLowerCase()))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function gitSummary(root) {
+  try {
+    const result = await execFileAsync("git", ["status", "--short"], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true
+    });
+    const safeLines = result.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.trim() && statusLineIsSafe(line));
+    return clip(safeLines.join("\n"), 1500);
+  } catch {
+    return "";
+  }
+}
+
+function extractJsonObject(text, expectedNonce = "") {
+  const raw = String(text || "");
+  const candidates = [];
+  const add = (value) => {
+    const parsed = parseJsonObjectCandidate(value);
+    if (parsed && !candidates.includes(parsed)) candidates.push(parsed);
+  };
+
+  const fenced = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (const match of fenced) add(match[1].trim());
+
+  for (let start = 0; start < raw.length; start += 1) {
+    if (raw[start] !== "{") continue;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < raw.length; i += 1) {
+      const ch = raw[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          add(raw.slice(start, i + 1));
+          break;
+        }
+      }
+    }
+  }
+
+  // Example JSON or schema echoes often appear before the real action. Prefer
+  // an object that actually carries an action, then one with the current nonce.
+  const actionObjects = candidates.filter(
+    (item) => typeof item.action === "string" && item.action.trim()
+  );
+  if (expectedNonce) {
+    const matching = actionObjects.find(
+      (item) =>
+        String(item.nonce ?? "").trim().toUpperCase() === String(expectedNonce).toUpperCase()
+    );
+    if (matching) return matching;
+  }
+  return actionObjects[0] || candidates[0] || null;
+}
+
+// AI Mode often leaves a Windows path with single backslashes in an otherwise
+// valid action object. Escape only unknown string escapes so the object can be
+// parsed without touching valid JSON escapes or structural punctuation.
+function repairLooseJsonBackslashes(value) {
+  const raw = String(value || "");
+  let out = "";
+  let inString = false;
+  for (let index = 0; index < raw.length; index += 1) {
+    const ch = raw[index];
+    if (!inString) {
+      out += ch;
+      if (ch === '"') inString = true;
+      continue;
+    }
+    if (ch === '"') {
+      out += ch;
+      inString = false;
+      continue;
+    }
+    if (ch === "\\") {
+      const next = raw[index + 1];
+      if (next === undefined) {
+        out += "\\\\";
+        continue;
+      }
+      if ('"\\/bfnrt'.includes(next)) {
+        out += ch + next;
+        index += 1;
+        continue;
+      }
+      if (next === "u" && /^[0-9a-fA-F]{4}$/.test(raw.slice(index + 2, index + 6))) {
+        out += ch + next;
+        index += 1;
+        continue;
+      }
+      out += "\\\\";
+      continue;
+    }
+    if (ch === "\n") {
+      out += "\\n";
+      continue;
+    }
+    if (ch === "\r") {
+      out += "\\r";
+      continue;
+    }
+    if (ch === "\t") {
+      out += "\\t";
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseJsonObjectCandidate(candidate) {
+  const text = String(candidate || "").trim();
+  if (!text) return null;
+  for (const value of [text, repairLooseJsonBackslashes(text)]) {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {}
+  }
+  return null;
+}
+
+function escapeLooseJsonString(value) {
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === "\\") {
+      const next = value[i + 1];
+      if (next === undefined) {
+        out += "\\\\";
+      } else if ('"\\/bfnrtu'.includes(next)) {
+        out += ch + next;
+        i += 1;
+      } else {
+        out += "\\\\";
+      }
+      continue;
+    }
+    if (ch === '"') out += '\\"';
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else out += ch;
+  }
+  return out;
+}
+
+function decodeLoosePath(raw) {
+  const collapsed = String(raw || "").replace(/\\\\/g, "\\");
+  return JSON.parse(`"${collapsed.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`);
+}
+
+// AI Mode usually wraps code in a JSON string, but often forgets to escape the
+// quotes inside the code itself. Recover that one shape without accepting a
+// different object or skipping the nonce check.
+function extractLooseWriteAction(answer, expectedNonce) {
+  const raw = String(answer || "");
+  const firstAction = raw.match(/"action"\s*:\s*"([a-z]+)"/i);
+  if (!firstAction || firstAction[1].toLowerCase() !== "write") return null;
+  if (!/"action"\s*:\s*"write"/i.test(raw)) return null;
+  const pathMatch = raw.match(/"path"\s*:\s*"((?:[^"\\]|\\.)*)"/i);
+  const nonceKey = raw.lastIndexOf('"nonce"');
+  if (!pathMatch || nonceKey < 0) return null;
+  const nonceMatch = raw.slice(nonceKey).match(/"nonce"\s*:\s*"([^"]+)"/i);
+  if (!nonceMatch) return null;
+
+  const nonce = nonceMatch[1].trim();
+  if (expectedNonce && nonce.toUpperCase() !== expectedNonce.toUpperCase()) {
+    return {
+      ok: false,
+      error: `Missing or incorrect verification nonce. Reply with "nonce":"${expectedNonce}".`
+    };
+  }
+
+  const contentKey = /"content"\s*:\s*"/i.exec(raw);
+  if (!contentKey) return null;
+  const contentStart = contentKey.index + contentKey[0].length;
+  if (contentStart >= nonceKey) return null;
+
+  let contentEnd = nonceKey;
+  let before = raw.slice(contentStart, contentEnd).trimEnd();
+  if (before.endsWith(",")) before = before.slice(0, -1).trimEnd();
+  if (!before.endsWith('"')) return null;
+  const looseContent = before.slice(0, -1);
+  const escaped = escapeLooseJsonString(looseContent);
+
+  let path;
+  try {
+    path = decodeLoosePath(pathMatch[1]);
+  } catch {
+    path = pathMatch[1];
+  }
+  let content;
+  try {
+    content = JSON.parse(`"${escaped}"`);
+  } catch {
+    return null;
+  }
+  if (typeof content !== "string" || !content) return null;
+  return {
+    ok: true,
+    action: { action: "write", path, content: normalizeWriteContent(path, content) }
+  };
+}
+
+// AI Mode sometimes returns an edit action with unescaped quotes, newlines, or
+// Windows backslashes in old/new. Recover the two fields by bounding them with
+// their known neighbours, then enforce the nonce.
+function extractLooseEditAction(answer, expectedNonce) {
+  const raw = String(answer || "");
+  const firstAction = raw.match(/"action"\s*:\s*"([a-z]+)"/i);
+  if (!firstAction || !["edit", "patch"].includes(firstAction[1].toLowerCase())) {
+    return null;
+  }
+  const pathMatch = raw.match(/"path"\s*:\s*"((?:[^"\\]|\\.)*)"/i);
+  const nonceKey = raw.lastIndexOf('"nonce"');
+  if (!pathMatch || nonceKey < 0) return null;
+  const nonceMatch = raw.slice(nonceKey).match(/"nonce"\s*:\s*"([^"]+)"/i);
+  if (!nonceMatch) return null;
+  const nonce = nonceMatch[1].trim();
+  if (expectedNonce && nonce.toUpperCase() !== expectedNonce.toUpperCase()) {
+    return {
+      ok: false,
+      error: `Missing or incorrect verification nonce. Reply with "nonce":"${expectedNonce}".`
+    };
+  }
+
+  const oldKey = /"old"\s*:\s*"/i.exec(raw);
+  const newKey = /"new"\s*:\s*"/i.exec(raw);
+  if (!oldKey || !newKey || newKey.index <= oldKey.index) return null;
+
+  const parseLoose = (value) => {
+    try {
+      return JSON.parse(`"${escapeLooseJsonString(value)}"`);
+    } catch {
+      return null;
+    }
+  };
+
+  const oldStart = oldKey.index + oldKey[0].length;
+  let oldRaw = raw.slice(oldStart, newKey.index).trimEnd();
+  if (oldRaw.endsWith(",")) oldRaw = oldRaw.slice(0, -1).trimEnd();
+  if (!oldRaw.endsWith('"')) return null;
+  const old = parseLoose(oldRaw.slice(0, -1));
+  if (typeof old !== "string") return null;
+  if (!old) return { ok: false, error: "edit.old must not be empty." };
+
+  const newStart = newKey.index + newKey[0].length;
+  let newRaw = raw.slice(newStart, nonceKey).trimEnd();
+  let replaceAll = false;
+  const replaceTail =
+    /\s*,?\s*"replaceAll"\s*:\s*(true|false)\s*,?\s*$/i.exec(newRaw);
+  if (replaceTail) {
+    replaceAll = replaceTail[1].toLowerCase() === "true";
+    newRaw = newRaw.slice(0, replaceTail.index).trimEnd();
+  }
+  if (newRaw.endsWith(",")) newRaw = newRaw.slice(0, -1).trimEnd();
+  if (!newRaw.endsWith('"')) return null;
+  const replacement = parseLoose(newRaw.slice(0, -1));
+  if (typeof replacement !== "string") return null;
+
+  let path;
+  try {
+    path = decodeLoosePath(pathMatch[1]);
+  } catch {
+    path = pathMatch[1];
+  }
+  return {
+    ok: true,
+    action: {
+      action: "edit",
+      path,
+      old: normalizeEditText(old),
+      new: normalizeEditReplacement(path, replacement),
+      replaceAll
+    }
+  };
+}
+
+// A raw JSON reply can be invalid only because a Windows path used single
+// backslashes. Recover the first list/read action and still enforce the nonce.
+function extractLoosePathAction(answer, expectedNonce) {
+  const raw = String(answer || "");
+  const firstAction = raw.match(/"action"\s*:\s*"([a-z]+)"/i);
+  if (!firstAction || !["list", "read"].includes(firstAction[1].toLowerCase())) return null;
+  const action = firstAction[1].toLowerCase();
+  const rest = raw.slice(firstAction.index);
+  const pathMatch = rest.match(/"path"\s*:\s*"([^"]*)"/i);
+  if (!pathMatch) return null;
+
+  const nonceKey = raw.lastIndexOf('"nonce"');
+  const nonceMatch =
+    nonceKey >= 0 ? raw.slice(nonceKey).match(/"nonce"\s*:\s*"([^"]+)"/i) : null;
+  if (expectedNonce && (!nonceMatch || nonceMatch[1].trim().toUpperCase() !== expectedNonce.toUpperCase())) {
+    return {
+      ok: false,
+      error: `Missing or incorrect verification nonce. Reply with "nonce":"${expectedNonce}".`
+    };
+  }
+
+  let path;
+  try {
+    path = decodeLoosePath(pathMatch[1]);
+  } catch {
+    return null;
+  }
+  if (action === "read") {
+    if (!path) return { ok: false, error: "read requires a path." };
+    const startMatch = rest.match(/"start"\s*:\s*(\d+)/i);
+    const endMatch = rest.match(/"end"\s*:\s*(\d+)/i);
+    const looseAction = { action, path };
+    if (startMatch) looseAction.start = Number(startMatch[1]);
+    if (endMatch) looseAction.end = Number(endMatch[1]);
+    return { ok: true, action: looseAction };
+  }
+  return { ok: true, action: { action, path: path || "." } };
+}
+
+// Shell commands often contain unescaped backslashes and quotes. Recover the
+// command field while still enforcing the per-request nonce.
+function extractLooseShellAction(answer, expectedNonce) {
+  const raw = String(answer || "");
+  const firstAction = raw.match(/"action"\s*:\s*"([a-z]+)"/i);
+  if (!firstAction || firstAction[1].toLowerCase() !== "shell") return null;
+  const nonceKey = raw.lastIndexOf('"nonce"');
+  const nonceMatch =
+    nonceKey >= 0 ? raw.slice(nonceKey).match(/"nonce"\s*:\s*"([^"]+)"/i) : null;
+  if (
+    expectedNonce &&
+    (!nonceMatch || nonceMatch[1].trim().toUpperCase() !== expectedNonce.toUpperCase())
+  ) {
+    return {
+      ok: false,
+      error: `Missing or incorrect verification nonce. Reply with "nonce":"${expectedNonce}".`
+    };
+  }
+  const command = extractLooseTextField(raw, "command", expectedNonce);
+  if (!command || !command.trim()) return null;
+  const cwd = extractLooseTextField(raw, "cwd", expectedNonce);
+  const timeoutMatch = raw.match(/"timeout"\s*:\s*(\d+)/i);
+  const action = { action: "shell", command };
+  if (cwd) action.cwd = cwd;
+  if (timeoutMatch) action.timeout = Number(timeoutMatch[1]);
+  return { ok: true, action };
+}
+
+// Recover a summary or question that contains an unescaped Windows path.
+// Ordinary JSON escapes (\", \\) are decoded; unknown or path-like
+// backslashes (for example C:\Users\HP\Desktop\test) stay literal.
+function extractLooseTextField(raw, field, nearNonce = "") {
+  const matcher = new RegExp(`"${field}"\\s*:\\s*"`, "gi");
+  const matches = [...raw.matchAll(matcher)];
+  if (!matches.length) return null;
+  let match = matches[0];
+  if (nearNonce) {
+    // Prefer the field belonging to the action with the current nonce. A
+    // schema example earlier in the reply must not supply the path while the
+    // real action's unescaped Windows path is decoded lossily.
+    const nonceIndex = raw
+      .toUpperCase()
+      .lastIndexOf(String(nearNonce).toUpperCase());
+    if (nonceIndex >= 0) {
+      const before = matches.filter((item) => item.index < nonceIndex);
+      if (before.length) match = before[before.length - 1];
+    }
+  }
+  let value = "";
+  let escaped = false;
+  for (let index = match.index + match[0].length; index < raw.length; index += 1) {
+    const ch = raw[index];
+    if (escaped) {
+      if (ch === '"' || ch === "\\") value += ch;
+      else value += `\\${ch}`;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      // A quote inside prose is allowed when more text follows; the field
+      // ends only when the quote is followed by a comma, brace, or end.
+      if (/^\s*(?:[,}]|$)/.test(raw.slice(index + 1))) break;
+      value += ch;
+      continue;
+    }
+    value += ch;
+  }
+  if (escaped) value += "\\";
+  return value;
+}
+
+function extractLooseCompletionAction(answer, expectedNonce) {
+  const raw = String(answer || "");
+  const actionMatch = raw.match(/"action"\s*:\s*"(done|ask)"/i);
+  if (!actionMatch) return null;
+
+  const nonceKey = raw.lastIndexOf('"nonce"');
+  const nonceMatch =
+    nonceKey >= 0 ? raw.slice(nonceKey).match(/"nonce"\s*:\s*"([^"]+)"/i) : null;
+  if (
+    expectedNonce &&
+    (!nonceMatch || nonceMatch[1].trim().toUpperCase() !== expectedNonce.toUpperCase())
+  ) {
+    return {
+      ok: false,
+      error: `Missing or incorrect verification nonce. Reply with "nonce":"${expectedNonce}".`
+    };
+  }
+
+  const action = actionMatch[1].toLowerCase();
+  if (action === "ask") {
+    const question = extractLooseTextField(raw, "question", expectedNonce);
+    if (!question || !question.trim()) return { ok: false, error: "ask requires a question." };
+    return { ok: true, action: { action, question } };
+  }
+  const summary = extractLooseTextField(raw, "summary", expectedNonce);
+  return { ok: true, action: { action: "done", summary: summary || "" } };
+}
+
+function decodeTransportContent(value) {
+  // Usually JSON.parse already turned \u003c into <. This catches a model that
+  // double-escaped the sequence while trying to protect HTML from AI Mode.
+  return String(value)
+    .replace(/\\u003c(?=\/?[A-Za-z!])/g, "<")
+    .replace(/\\u003e/g, ">");
+}
+
+function normalizeCssArtifacts(content) {
+  // AI Mode sometimes renders a JSON \n escape as "}\ n" in CSS. A
+  // backslash-space-n cannot be valid at a block boundary, so restore the
+  // newline instead of forcing the agent to fight the transport.
+  return String(content)
+    .replace(/([};{])\s*\\[ \t]+r\\[ \t]+n\b/g, "$1\n")
+    .replace(/([};{])\s*\\[ \t]+n\b/g, "$1\n");
+}
+
+function normalizeWriteContent(path, content) {
+  const out = decodeTransportContent(content);
+  return /\.css$/i.test(String(path || "")) ? normalizeCssArtifacts(out) : out;
+}
+
+// Old text must match the file exactly, so only decode the transport escape.
+// New text gets the same CSS repair as a complete write.
+function normalizeEditText(value) {
+  return decodeTransportContent(value);
+}
+
+function normalizeEditReplacement(path, value) {
+  return normalizeWriteContent(path, value);
+}
+
+// Targeted edits first try an exact match. Models frequently re-indent the text
+// they copy (a 1-space file, a 2-space reply) or drop trailing spaces, which
+// makes an otherwise correct patch miss. Retry a whole-line match with
+// whitespace normalized, but only accept it when it is unique and keep the
+// file's own indentation when applying the replacement.
+function findRelaxedEditMatch(haystack, needle) {
+  const haystackLines = haystack.split("\n");
+  const needleLines = needle.split("\n");
+  if (!needleLines.some((line) => line.trim())) return null;
+  const offsets = [];
+  let total = 0;
+  for (const line of haystackLines) {
+    offsets.push(total);
+    total += line.length + 1;
+  }
+  for (const mode of ["trailing", "indent"]) {
+    const key =
+      mode === "trailing"
+        ? (line) => line.replace(/[ \t]+$/, "")
+        : (line) => line.replace(/^[ \t]+|[ \t]+$/g, "");
+    const wanted = needleLines.map(key);
+    const spans = [];
+    for (let index = 0; index + wanted.length <= haystackLines.length; index += 1) {
+      let matched = true;
+      for (let offset = 0; offset < wanted.length; offset += 1) {
+        if (key(haystackLines[index + offset]) !== wanted[offset]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const lastLine = index + wanted.length - 1;
+        spans.push({
+          line: index + 1,
+          start: offsets[index],
+          length: offsets[lastLine] + haystackLines[lastLine].length - offsets[index]
+        });
+      }
+    }
+    if (spans.length) return { mode, spans };
+  }
+  return null;
+}
+
+// Map the model's replacement onto the file's indentation. With an unchanged
+// line count each line keeps its relative indent change; otherwise only the
+// first line is anchored.
+function reindentForFile(fileLines, needleLines, replacement) {
+  const replacementLines = replacement.split("\n");
+  const lead = (line) => /^[\t ]*/.exec(line)[0];
+  const anchor = (fileLine, needleLine, replacementLine) => {
+    if (!replacementLine.trim()) return replacementLine;
+    const fileLead = lead(fileLine || "");
+    const needleLead = lead(needleLine || "");
+    const replacementLead = lead(replacementLine);
+    let nextLead;
+    if (replacementLead.startsWith(needleLead)) {
+      nextLead = fileLead + replacementLead.slice(needleLead.length);
+    } else if (needleLead.startsWith(replacementLead)) {
+      nextLead = fileLead;
+    } else {
+      nextLead = replacementLead;
+    }
+    return nextLead + replacementLine.slice(replacementLead.length);
+  };
+  if (replacementLines.length === needleLines.length) {
+    return replacementLines
+      .map((line, index) => anchor(fileLines[index], needleLines[index], line))
+      .join("\n");
+  }
+  return replacementLines
+    .map((line, index) =>
+      index === 0 ? anchor(fileLines[0], needleLines[0], line) : line
+    )
+    .join("\n");
+}
+
+function nonOverlappingSpans(spans) {
+  const ordered = [...spans].sort((a, b) => a.start - b.start);
+  const picked = [];
+  let lastEnd = -1;
+  for (const span of ordered) {
+    if (span.start >= lastEnd) {
+      picked.push(span);
+      lastEnd = span.start + span.length;
+    }
+  }
+  return picked;
+}
+
+// Actionable feedback when an edit misses: point at the closest current line
+// and quote the exact text so the next attempt can copy it verbatim.
+function diagnoseEditMiss(rel, file, needle) {
+  const fileLines = file.split("\n");
+  const needleLines = needle.split("\n").filter((line) => line.trim());
+  let anchor = null;
+  for (const line of needleLines) {
+    if (line.trim().length < 8) continue;
+    const index = fileLines.findIndex((fileLine) => fileLine.trim() === line.trim());
+    if (index >= 0 && (!anchor || line.length > anchor.length)) {
+      anchor = { index, length: line.length };
+    }
+  }
+  if (anchor) {
+    const from = Math.max(0, anchor.index - 1);
+    const to = Math.min(fileLines.length - 1, anchor.index + 2);
+    const snippet = fileLines
+      .slice(from, to + 1)
+      .map((line) => clip(line, 160))
+      .join("\n");
+    return (
+      `edit.old was not found in ${rel}, but part of it matches line ${anchor.index + 1}. ` +
+      `The current text there is:\n${snippet}\n` +
+      "Copy those exact lines into old (same indentation and whitespace), or use a shorter 1-3 line span. " +
+      "Keep every < and > encoded as \\u003c and \\u003e."
+    );
+  }
+  return (
+    `edit.old was not found in ${rel}. Copy old verbatim from the read context, including indentation ` +
+    "and whitespace, or use a shorter 1-3 line span. Keep every < and > encoded as \\u003c and \\u003e."
+  );
+}
+
+function loosePathField(answer, field, nearNonce = "") {
+  const raw = extractLooseTextField(answer, field, nearNonce);
+  if (!raw) return null;
+  try {
+    return decodeLoosePath(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function parseAction(answer, expectedNonce) {
+  const rawAnswer = String(answer || "");
+  const actionMentions = [
+    ...rawAnswer.matchAll(/"action"\s*:\s*"([a-z]+)"/gi)
+  ];
+  // Loose recovery is only safe when the reply contains one action. With more
+  // than one, fields from an example object could be paired with the nonce
+  // from the real object and execute the wrong edit or command.
+  const looseFallback = () => {
+    if (actionMentions.length > 1) {
+      return {
+        ok: false,
+        error:
+          "The reply contains more than one action object. Return exactly one JSON action object, " +
+          "with no schema examples, code samples, or prior replies."
+      };
+    }
+    return (
+      extractLooseWriteAction(answer, expectedNonce) ||
+      extractLooseEditAction(answer, expectedNonce) ||
+      extractLoosePathAction(answer, expectedNonce) ||
+      extractLooseShellAction(answer, expectedNonce) ||
+      extractLooseCompletionAction(answer, expectedNonce)
+    );
+  };
+  const parsed = extractJsonObject(answer, expectedNonce);
+  if (!parsed) {
+    const loose = looseFallback();
+    if (loose) return loose;
+    return { ok: false, error: "The reply did not contain a JSON action object." };
+  }
+  const nonce = String(parsed.nonce ?? "").trim().replace(/^["'`]|["'`]$/g, "");
+  if (expectedNonce && nonce.toUpperCase() !== expectedNonce.toUpperCase()) {
+    const loose = looseFallback();
+    if (loose?.ok) return loose;
+    if (loose && !loose.ok) return loose;
+    return {
+      ok: false,
+      error: `Missing or incorrect verification nonce. Reply with "nonce":"${expectedNonce}".`
+    };
+  }
+  const cleanPath = (value) => {
+    let out = String(value || "").trim().replace(/^@/, "");
+    if (
+      (out.startsWith("`") && out.endsWith("`")) ||
+      (out.startsWith("\"") && out.endsWith("\"")) ||
+      (out.startsWith("'") && out.endsWith("'"))
+    ) {
+      out = out.slice(1, -1).trim();
+    }
+    return out;
+  };
+  // The parsed object can lose backslashes that happen to be valid JSON
+  // escapes (C:\raw). Recover the raw field only when it agrees with the
+  // parsed value; otherwise a schema example earlier in the reply could
+  // redirect the action to a different path.
+  const samePathText = (left, right) => {
+    const norm = (value) =>
+      String(value ?? "")
+        .trim()
+        .replace(/^@/, "")
+        .replace(/^[`"']|[`"']$/g, "")
+        // An unescaped Windows path can contain sequences such as \r or \t
+        // that JSON turns into control characters. Restore the letter the
+        // escape consumed before comparing against the literal raw path.
+        .replace(/\x0d/g, "r")
+        .replace(/\x0a/g, "n")
+        .replace(/\x09/g, "t")
+        .replace(/\x08/g, "b")
+        .replace(/\x0c/g, "f")
+        .replace(/[\x00-\x1f]/g, "")
+        .replace(/[\\/]/g, "")
+        .toLowerCase();
+    return norm(left) === norm(right);
+  };
+  const preferRaw = (loose, parsedValue) => {
+    if (!loose) return parsedValue;
+    if (!parsedValue) return loose;
+    return samePathText(loose, parsedValue) ? loose : parsedValue;
+  };
+  const rawPath = preferRaw(
+    loosePathField(answer, "path", expectedNonce),
+    parsed.path
+  );
+  const rawFrom = preferRaw(
+    loosePathField(answer, "from", expectedNonce),
+    parsed.from || parsed.path
+  );
+  const rawTo = preferRaw(
+    loosePathField(answer, "to", expectedNonce) ||
+      loosePathField(answer, "destination", expectedNonce),
+    parsed.to || parsed.destination
+  );
+  const rawTarget = preferRaw(
+    loosePathField(answer, "target", expectedNonce),
+    parsed.target || parsed.path
+  );
+  const rawCwd = preferRaw(
+    loosePathField(answer, "cwd", expectedNonce),
+    parsed.cwd
+  );
+  const rawPattern = preferRaw(
+    extractLooseTextField(answer, "pattern", expectedNonce),
+    parsed.pattern
+  );
+  const rawInclude = preferRaw(
+    extractLooseTextField(answer, "include", expectedNonce),
+    parsed.include
+  );
+  let action = String(parsed.action || "").trim().toLowerCase();
+  if (action === "patch") action = "edit";
+  if (
+    ![
+      "list",
+      "read",
+      "write",
+      "edit",
+      "plan",
+      "apply",
+      "ask",
+      "done",
+      "shell",
+      "mkdir",
+      "stat",
+      "move",
+      "trash",
+      "glob",
+      "grep"
+    ].includes(action)
+  ) {
+    return { ok: false, error: `Unknown action: ${parsed.action || "(missing)"}.` };
+  }
+  if (action === "list") {
+    return {
+      ok: true,
+      action: { action, path: cleanPath(rawPath || parsed.path || ".") || "." }
+    };
+  }
+  if (action === "stat") {
+    const statPath = rawPath || parsed.path;
+    if (!statPath) return { ok: false, error: "stat requires a path." };
+    return { ok: true, action: { action, path: cleanPath(statPath) } };
+  }
+  if (action === "mkdir") {
+    if (!rawPath && !parsed.path) return { ok: false, error: "mkdir requires a path." };
+    return {
+      ok: true,
+      action: {
+        action,
+        path: cleanPath(rawPath || parsed.path),
+        recursive: parsed.recursive !== false
+      }
+    };
+  }
+  if (action === "move") {
+    const from = rawFrom || parsed.from || parsed.path;
+    const to = rawTo || parsed.to || parsed.destination;
+    if (!from) return { ok: false, error: "move requires a from path." };
+    if (!to) return { ok: false, error: "move requires a to path." };
+    return {
+      ok: true,
+      action: {
+        action,
+        from: cleanPath(from),
+        to: cleanPath(to),
+        overwrite: parsed.overwrite === true
+      }
+    };
+  }
+  if (action === "trash") {
+    const target = rawPath || rawTarget || parsed.path || parsed.target;
+    if (!target) return { ok: false, error: "trash requires a path." };
+    return { ok: true, action: { action, path: cleanPath(target) } };
+  }
+  if (action === "glob") {
+    if (!rawPattern && !parsed.pattern) return { ok: false, error: "glob requires a pattern." };
+    const limit = parsed.limit === undefined ? 200 : Number(parsed.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+      return { ok: false, error: "glob.limit must be an integer from 1 to 1000." };
+    }
+    return {
+      ok: true,
+      action: {
+        action,
+        pattern: cleanGlobPattern(rawPattern || parsed.pattern),
+        path: cleanPath(rawPath || parsed.path || ".") || ".",
+        limit,
+        hidden: parsed.hidden === true
+      }
+    };
+  }
+  if (action === "grep") {
+    if (!rawPattern && !parsed.pattern) return { ok: false, error: "grep requires a pattern." };
+    const limit = parsed.limit === undefined ? 100 : Number(parsed.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      return { ok: false, error: "grep.limit must be an integer from 1 to 500." };
+    }
+    return {
+      ok: true,
+      action: {
+        action,
+        pattern: String(rawPattern || parsed.pattern),
+        path: cleanPath(rawPath || parsed.path || ".") || ".",
+        include:
+          rawInclude === null && parsed.include === undefined
+            ? undefined
+            : cleanGlobPattern(rawInclude || parsed.include),
+        literal: parsed.literal === true,
+        ignoreCase: parsed.ignoreCase === true,
+        limit
+      }
+    };
+  }
+  if (action === "read") {
+    if (!rawPath && !parsed.path) return { ok: false, error: "read requires a path." };
+    const start = parsed.start === undefined ? undefined : Number(parsed.start);
+    const end = parsed.end === undefined ? undefined : Number(parsed.end);
+    if (start !== undefined && (!Number.isInteger(start) || start < 1)) {
+      return { ok: false, error: "read.start must be a positive line number." };
+    }
+    if (end !== undefined && (!Number.isInteger(end) || end < 1)) {
+      return { ok: false, error: "read.end must be a positive line number." };
+    }
+    return {
+      ok: true,
+      action: { action, path: cleanPath(rawPath || parsed.path), start, end }
+    };
+  }
+  if (action === "write") {
+    if (!rawPath && !parsed.path) return { ok: false, error: "write requires a path." };
+    if (typeof parsed.content !== "string") {
+      return { ok: false, error: "write requires a string content field." };
+    }
+    const writePath = cleanPath(rawPath || parsed.path);
+    return {
+      ok: true,
+      action: {
+        action,
+        path: writePath,
+        content: normalizeWriteContent(writePath, parsed.content)
+      }
+    };
+  }
+  if (action === "edit") {
+    if (!rawPath && !parsed.path) return { ok: false, error: "edit requires a path." };
+    if (typeof parsed.old !== "string") {
+      return { ok: false, error: "edit requires a string old field." };
+    }
+    if (typeof parsed.new !== "string") {
+      return { ok: false, error: "edit requires a string new field." };
+    }
+    if (!parsed.old) return { ok: false, error: "edit.old must not be empty." };
+    const editPath = cleanPath(rawPath || parsed.path);
+    return {
+      ok: true,
+      action: {
+        action,
+        path: editPath,
+        old: normalizeEditText(parsed.old),
+        new: normalizeEditReplacement(editPath, parsed.new),
+        replaceAll: parsed.replaceAll === true
+      }
+    };
+  }
+  if (action === "plan") {
+    if (!Array.isArray(parsed.steps) || parsed.steps.length === 0) {
+      return { ok: false, error: "plan requires a non-empty steps array." };
+    }
+    if (parsed.steps.length > 12) {
+      return { ok: false, error: "plan.steps must contain at most 12 steps." };
+    }
+    const steps = [];
+    for (let index = 0; index < parsed.steps.length; index += 1) {
+      const step = parsed.steps[index];
+      if (typeof step !== "string" || !step.trim()) {
+        return { ok: false, error: `plan.steps[${index}] must be a non-empty string.` };
+      }
+      steps.push(clip(step.trim(), 300));
+    }
+    return { ok: true, action: { action, steps } };
+  }
+  if (action === "apply") {
+    return { ok: true, action: { action } };
+  }
+  if (action === "shell") {
+    if (typeof parsed.command !== "string" || !parsed.command.trim()) {
+      return { ok: false, error: "shell requires a command string." };
+    }
+    const timeout =
+      parsed.timeout === undefined ? undefined : Number(parsed.timeout);
+    if (timeout !== undefined && (!Number.isFinite(timeout) || timeout < 1000)) {
+      return { ok: false, error: "shell.timeout must be at least 1000 ms." };
+    }
+    const shellCwd = rawCwd || parsed.cwd;
+    return {
+      ok: true,
+      action: {
+        action,
+        command: parsed.command,
+        cwd: shellCwd === undefined ? undefined : cleanPath(shellCwd),
+        timeout
+      }
+    };
+  }
+  if (action === "ask") {
+    if (!parsed.question) return { ok: false, error: "ask requires a question." };
+    return { ok: true, action: { action, question: String(parsed.question) } };
+  }
+  return { ok: true, action: { action: "done", summary: String(parsed.summary || "") } };
+}
+
+async function callDirect(prompt, options, workDir, images = []) {
+  const imageMode = images.length > 0;
+  const limit = imageMode
+    ? Math.min(MAX_IMAGE_PROMPT_CHARS, options.maxPromptChars)
+    : options.maxPromptChars;
+  if (prompt.length > limit) {
+    throw new AimodeError(
+      imageMode
+        ? `Image agent context is ${prompt.length} characters; AI Mode's image composer accepts ${MAX_IMAGE_PROMPT_CHARS}.\n` +
+            "Use @file less often or read a smaller line range."
+        : `Agent context is ${prompt.length} characters; the limit is ${options.maxPromptChars}.\n` +
+            "Use @file less often, read line ranges, or raise --max-prompt-chars."
+    );
+  }
+  const promptPath = join(workDir, `prompt-${randomUUID()}.txt`);
+  await writeFile(promptPath, prompt, "utf8");
+  const directScript = imageMode
+    ? process.env.AIMODE_BROWSER_ASK
+      ? resolve(process.env.AIMODE_BROWSER_ASK)
+      : DEFAULT_BROWSER
+    : process.env.AIMODE_CODE_DIRECT
+      ? resolve(process.env.AIMODE_CODE_DIRECT)
+      : DEFAULT_DIRECT;
+  const timeout = Number(
+    imageMode
+      ? process.env.AIMODE_IMAGE_TIMEOUT_MS || process.env.AIMODE_CODE_TIMEOUT_MS
+      : process.env.AIMODE_CODE_TIMEOUT_MS
+  ) || (imageMode ? 360000 : 180000);
+  const args = imageMode
+    ? [
+        directScript,
+        "--json",
+        "--prompt-file",
+        promptPath,
+        ...images.flatMap((image) => ["--image", image]),
+        "--timeout",
+        String(Math.max(30000, timeout - 15000)),
+        ...(options.pro ? ["--pro"] : [])
+      ]
+    : [
+        directScript,
+        "--json",
+        "--prompt-file",
+        promptPath,
+        "--no-heading-check",
+        ...(options.pro ? ["--pro"] : [])
+      ];
+  const label = imageMode ? "AI Mode image upload" : "AI Mode direct";
+
+  let stdout;
+  try {
+    const result = await execFileAsync(process.execPath, args, {
+      encoding: "utf8",
+      timeout,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true
+    });
+    stdout = result.stdout;
+  } catch (error) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(error?.stdout || "").trim());
+    } catch {}
+    if (parsed?.error) {
+      const hint = parsed.hint ? `\n${parsed.hint}` : "";
+      throw new AimodeError(`${label} failed: ${parsed.error}${hint}`, 2);
+    }
+    if (error?.killed) throw new AimodeError(`${label} timed out after ${timeout} ms.`, 2);
+    const detail = String(error?.stderr || error?.message || error).trim();
+    throw new AimodeError(
+      `Could not run the ${imageMode ? "browser image client" : "direct client"}: ${detail}`,
+      2
+    );
+  }
+
+  let result;
+  try {
+    result = JSON.parse(String(stdout).trim());
+  } catch {
+    throw new AimodeError(
+      `The ${imageMode ? "browser image client" : "direct client"} returned invalid JSON.`,
+      2
+    );
+  }
+  if (!result.ok) {
+    const hint = result.hint ? `\n${result.hint}` : "";
+    throw new AimodeError(`${label} failed: ${result.error || "unknown error"}${hint}`, 2);
+  }
+  if (!String(result.answer || "").trim()) {
+    throw new AimodeError("AI Mode returned an empty answer.", 2);
+  }
+  return String(result.answer);
+}
+
+// Pause-and-retry around a direct request. The prompt is deliberately reused
+// byte-for-byte, so a verification pause does not consume a step or discard the
+// plan, staged files, reads, answers, or action history held by runAgent.
+async function callDirectWithVerification(
+  session,
+  prompt,
+  options,
+  workDir,
+  images = [],
+  thinking = null,
+  onPause = null
+) {
+  let retrying = false;
+  while (true) {
+    if (retrying && thinking && !options.json) {
+      uiThinking(thinking.label, thinking.detail);
+    }
+    retrying = true;
+    try {
+      return await callDirect(prompt, options, workDir, images);
+    } catch (error) {
+      if (!isHumanVerificationError(error)) throw error;
+      if (!options.json) uiClearThinking();
+      if (!canPauseForVerification(session, options)) {
+        const blocked = new AimodeError(
+          "Google needs human verification before it can answer, and this run cannot pause for it.\n" +
+            "Open the dedicated Chrome window, refresh https://www.google.com, complete the captcha/consent check, then retry.\n" +
+            (options.json
+              ? "This run uses --json, so interactive prompts are disabled."
+              : "This run is not attached to a terminal.") +
+            `\nReason: ${clip(String(error.message).split("\n")[0], 300)}`,
+          2
+        );
+        blocked.humanVerification = true;
+        throw blocked;
+      }
+      uiHumanVerification(error);
+      const proceed = await askHumanVerification(session);
+      if (!proceed) {
+        const stopped = new AimodeError("Stopped while waiting for human verification.", 2, true);
+        stopped.humanVerification = true;
+        throw stopped;
+      }
+      if (onPause) onPause();
+    }
+  }
+}
+
+function decodeShellBytes(buffer) {
+  // Some Windows tools (reg, wmic, and UTF-16 redirected output) emit UTF-16LE.
+  // UTF-8 decoding would otherwise leave NULs between every character.
+  if (buffer.length >= 4) {
+    let oddZeros = 0;
+    let pairs = 0;
+    for (let index = 1; index < buffer.length; index += 2) {
+      pairs += 1;
+      if (buffer[index] === 0) oddZeros += 1;
+    }
+    if (pairs >= 2 && oddZeros / pairs > 0.6) {
+      return buffer.toString("utf16le").replace(/\0+$/g, "");
+    }
+  }
+  const utf8 = new TextDecoder("utf-8", { fatal: false }).decode(buffer);
+  const replacements = (utf8.match(/\uFFFD/g) || []).length;
+  // Windows commands such as `dir` can emit the console code page, not UTF-8.
+  // Fall back to a byte-preserving decode when the UTF-8 result is mostly junk.
+  if (replacements > Math.max(2, Math.floor(utf8.length * 0.02))) {
+    return buffer.toString("latin1");
+  }
+  return utf8;
+}
+
+function redactShellOutput(text) {
+  let out = String(text || "");
+  out = out.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi,
+    "[redacted private key]"
+  );
+  out = out.replace(
+    /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g,
+    "[redacted token]"
+  );
+  out = out.replace(
+    /\b((?:api[_-]?key|secret|password|passwd|token|authorization)\s*[:=]\s*)([^\s"']{6,})/gi,
+    "$1[redacted]"
+  );
+  return out;
+}
+
+async function runShell(session, command, cwd, timeoutMs, options) {
+  const cmd = String(command || "").trim();
+  if (!cmd) throw new AimodeError("Shell command is empty.", 2, true);
+  if (cmd.length > 8000) {
+    throw new AimodeError("Shell command is longer than 8000 characters.", 2, true);
+  }
+
+  let workingDir = session.root;
+  if (cwd) {
+    const raw = stripPathQuotes(String(cwd));
+    workingDir = isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw)
+      ? resolve(raw)
+      : resolve(session.root, raw);
+  }
+  let info;
+  try {
+    info = await stat(workingDir);
+  } catch (error) {
+    throw new AimodeError(`Shell directory is not accessible: ${workingDir}\n${error.message}`, 2, true);
+  }
+  if (!info.isDirectory()) {
+    throw new AimodeError(`Shell cwd is not a directory: ${workingDir}`, 2, true);
+  }
+
+  const timeout = Math.max(
+    1000,
+    Math.min(Number(timeoutMs) || Number(options.shellTimeout) || 120000, 3600000)
+  );
+  const maxOutput = Math.max(
+    1000,
+    Math.min(Number(options.maxShellOutput) || 8000, 100000)
+  );
+  const isWindows = process.platform === "win32";
+
+  return await new Promise((resolvePromise, reject) => {
+    let child;
+    try {
+      // Let Node invoke the platform shell. Passing the command as one string
+      // with shell: true preserves quoted PowerShell commands such as
+      // `powershell -Command "Get-Content file"`; manually handing a quoted
+      // string to cmd.exe /s /c made PowerShell echo the command text instead
+      // of reading the file.
+      child = spawn(cmd, [], {
+        shell: true,
+        cwd: workingDir,
+        env: {
+          ...process.env,
+          GIT_PAGER: "cat",
+          PAGER: "cat",
+          GIT_TERMINAL_PROMPT: "0"
+        },
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+    } catch (error) {
+      reject(new AimodeError(`Could not start shell: ${error.message}`, 2, true));
+      return;
+    }
+
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let outTruncated = false;
+    let errTruncated = false;
+    let timedOut = false;
+    let settled = false;
+    let timer;
+    let forceTimer;
+
+    const collect = (chunk, chunks, usedBytes, markTruncated) => {
+      const remaining = maxOutput - usedBytes;
+      if (remaining <= 0) {
+        markTruncated();
+        return usedBytes;
+      }
+      if (chunk.length > remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        markTruncated();
+        return maxOutput;
+      }
+      chunks.push(chunk);
+      return usedBytes + chunk.length;
+    };
+
+    child.stdout.on("data", (chunk) => {
+      outBytes = collect(chunk, outChunks, outBytes, () => {
+        outTruncated = true;
+      });
+    });
+    child.stderr.on("data", (chunk) => {
+      errBytes = collect(chunk, errChunks, errBytes, () => {
+        errTruncated = true;
+      });
+    });
+    const finish = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(forceTimer);
+      const stdout = redactShellOutput(decodeShellBytes(Buffer.concat(outChunks)));
+      const stderr = redactShellOutput(decodeShellBytes(Buffer.concat(errChunks)));
+      resolvePromise({
+        command: cmd,
+        cwd: workingDir,
+        code: code === null ? null : code,
+        signal: signal || null,
+        timeout,
+        timedOut,
+        stdoutTruncated: outTruncated,
+        stderrTruncated: errTruncated,
+        stdout: outTruncated ? `${stdout}\n… (shell output truncated)` : stdout,
+        stderr: errTruncated ? `${stderr}\n… (shell error output truncated)` : stderr
+      });
+    };
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(forceTimer);
+      reject(new AimodeError(`Shell command failed to start: ${error.message}`, 2, true));
+    });
+    child.on("close", (code, signal) => finish(code, signal));
+
+    timer = setTimeout(async () => {
+      timedOut = true;
+      // A shell wrapper can ignore a kill or leave a grandchild holding the
+      // pipes open. Settle with the captured output after a short grace
+      // period instead of leaving the agent waiting forever.
+      forceTimer = setTimeout(() => finish(null, "SIGKILL"), 5000);
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      if (isWindows && child.pid) {
+        await execFileAsync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+          windowsHide: true
+        }).catch(() => {});
+      }
+    }, timeout);
+  });
+}
+
+function buildReadContext(readCache, budget) {
+  if (!readCache?.size) return "";
+  const entries = [...readCache.values()].sort((a, b) => b.seq - a.seq);
+  const parts = [];
+  const omitted = [];
+  let remaining = Math.max(0, budget);
+  for (const entry of entries) {
+    const label = entry.staged
+      ? `staged, ${entry.totalLines} lines`
+      : entry.full
+        ? `complete, ${entry.totalLines} lines`
+        : `lines ${entry.startLine}-${entry.endLine} of ${entry.totalLines}${
+            entry.truncated ? ", output truncated" : ""
+          }`;
+    const header = `--- ${entry.rel} (${label}) ---\n`;
+    const block = `${header}${entry.content}`;
+    if (block.length <= remaining) {
+      parts.push(block);
+      remaining -= block.length + 2;
+      continue;
+    }
+    // A file can legitimately be larger than one prompt. Show as much of its
+    // head as fits so the agent can still target real code, and say plainly
+    // that the tail is missing so it does not rewrite the file blindly.
+    const room = remaining - header.length - 320;
+    if (room >= 400) {
+      const shown = entry.content.slice(0, Math.max(0, room - 28));
+      const note =
+        `\n… (only the first ${shown.length} of ${entry.content.length} characters are shown; ` +
+        "do not rewrite the complete file from this excerpt. Read a line range for the rest, " +
+        "or use a targeted edit.)";
+      parts.push(`${header}${shown}${note}`);
+      remaining = 0;
+    } else {
+      omitted.push(entry.rel);
+    }
+  }
+  if (omitted.length) {
+    const lead = parts.length
+      ? "Stage the file whose content is shown above first; read an omitted file next if you still need it."
+      : "Read a smaller line range, or raise --max-prompt-chars.";
+    parts.push(`(Content omitted for prompt space: ${omitted.join(", ")}. ${lead})`);
+  }
+  return parts.join("\n\n");
+}
+
+const AGENT_WORKFLOW_RULES = `- Workflow: Discover, Plan, Implement, Apply, Verify, Repair, Done.
+- Discover first: read the project manifest and relevant files; identify package manager, dependencies, and install/build/test commands.
+- For multi-step work, call plan with 3-8 concrete steps and update it as work progresses.
+- Staged files are not on disk. Call apply before install/build/test. apply validates, shows the diff, writes files, and keeps backups.
+- After apply, run the real install/build/test. For package.json changes, run e.g. npm install, then npm run build.
+- A non-zero exit code is a failure: read stdout/stderr, inspect the file/line, fix the root cause, apply, rerun. Never repeat a failing command unchanged.
+- Do not call done after staging a conversion or dependency change. done means verification passed; if shell is disabled, state the exact command the user must run.
+- Do not leave a dev server or long-running process running.`;
+
+const IMAGE_WORKFLOW_RULES = `- Workflow: discover, plan multi-step work, stage, apply, verify, fix, done.
+- Staged files are not on disk. Call apply before install/build/test.
+- After applying package.json or dependency changes, run the install and build/test commands, for example npm install then npm run build. Fix failures and rerun.
+- Do not call done after staging a conversion; done means verification passed or the exact user command is stated.`;
+
+function isPackageManifest(rel) {
+  return String(rel || "").replace(/\\/g, "/").replace(/^\.\//, "") === "package.json";
+}
+
+function stagedEntry(staged, rel) {
+  const wanted = String(rel || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  for (const change of staged?.values?.() || []) {
+    if (String(change.rel || "").replace(/\\/g, "/").replace(/^\.\//, "") === wanted) {
+      return change;
+    }
+  }
+  return null;
+}
+
+async function projectWorkflowInfo(root, staged) {
+  const stagedPackage = stagedEntry(staged, "package.json");
+  let manifest = null;
+  let source = stagedPackage ? "staged" : "disk";
+  if (stagedPackage) {
+    try {
+      manifest = JSON.parse(String(stagedPackage.newText || "").replace(/^\uFEFF/, ""));
+    } catch {
+      return {
+        hasPackage: true,
+        invalid: true,
+        source,
+        manager: "npm",
+        install: "npm install",
+        verify: "",
+        scripts: []
+      };
+    }
+  } else {
+    try {
+      manifest = JSON.parse(
+        String(await readFile(join(root, "package.json"), "utf8")).replace(/^\uFEFF/, "")
+      );
+    } catch {
+      return { hasPackage: false, manager: "npm", install: "", verify: "", scripts: [] };
+    }
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return { hasPackage: false, manager: "npm", install: "", verify: "", scripts: [] };
+  }
+
+  const scriptsObject =
+    manifest.scripts && typeof manifest.scripts === "object" && !Array.isArray(manifest.scripts)
+      ? manifest.scripts
+      : {};
+  const scripts = Object.keys(scriptsObject).filter(
+    (name) => typeof scriptsObject[name] === "string"
+  );
+  const verifyScript =
+    ["build", "test", "typecheck", "lint", "check"].find((name) => scripts.includes(name)) || "";
+
+  const lockfiles = [
+    ["pnpm-lock.yaml", "pnpm"],
+    ["yarn.lock", "yarn"],
+    ["bun.lockb", "bun"],
+    ["bun.lock", "bun"],
+    ["package-lock.json", "npm"]
+  ];
+  let manager = "npm";
+  let lockfile = "";
+  for (const [name, candidate] of lockfiles) {
+    if (stagedEntry(staged, name)) {
+      manager = candidate;
+      lockfile = name;
+      break;
+    }
+    try {
+      await stat(join(root, name));
+      manager = candidate;
+      lockfile = name;
+      break;
+    } catch {}
+  }
+
+  const install =
+    manager === "npm"
+      ? "npm install"
+      : manager === "pnpm"
+        ? "pnpm install"
+        : manager === "yarn"
+          ? "yarn install"
+          : "bun install";
+  const verify = verifyScript
+    ? manager === "npm"
+      ? `npm run ${verifyScript}`
+      : manager === "pnpm"
+        ? `pnpm run ${verifyScript}`
+        : manager === "yarn"
+          ? `yarn ${verifyScript}`
+          : `bun run ${verifyScript}`
+    : "";
+
+  return {
+    hasPackage: true,
+    invalid: false,
+    source,
+    manager,
+    lockfile,
+    scripts,
+    install,
+    verify,
+    verifyScript
+  };
+}
+
+function projectWorkflowText(info) {
+  if (!info?.hasPackage) return "(no package.json found)";
+  if (info.invalid) return "package.json is invalid JSON; fix it before verification.";
+  return [
+    `package.json: ${info.source}`,
+    `package manager: ${info.manager}${info.lockfile ? ` (${info.lockfile})` : ""}`,
+    `scripts: ${info.scripts.length ? info.scripts.join(", ") : "(none)"}`,
+    info.install ? `install: ${info.install}` : "",
+    info.verify ? `verify after apply: ${info.verify}` : ""
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function mergeApplyRecords(previous, nextChanges) {
+  if (!previous?.changes?.length) return { changes: nextChanges };
+  const byKey = new Map(previous.changes.map((change) => [keyFor(change.target), change]));
+  for (const change of nextChanges) {
+    const key = keyFor(change.target);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, change);
+    } else {
+      // Keep the first backup/original bytes for /undo, but point undo at the
+      // most recent content so it can verify the current file safely.
+      byKey.set(key, {
+        ...existing,
+        newBytes: change.newBytes,
+        newText: change.newText,
+        mode: change.mode
+      });
+    }
+  }
+  return { changes: [...byKey.values()] };
+}
+
+async function previewAppliedChanges(lastApply, workDir) {
+  const changes = [];
+  for (const change of lastApply?.changes || []) {
+    const diff = await makeDiff(
+      {
+        rel: change.rel,
+        isNew: change.isNew,
+        originalText: Buffer.from(change.originalBytes || []).toString("utf8"),
+        newText: Buffer.from(change.newBytes || []).toString("utf8")
+      },
+      workDir
+    );
+    const stat = diffStat(diff);
+    changes.push({
+      path: change.rel,
+      diff,
+      newFile: change.isNew,
+      additions: stat.additions,
+      deletions: stat.deletions
+    });
+  }
+  return changes;
+}
+
+function commandLooksLikeInstall(command) {
+  return /\b(?:npm|pnpm|yarn|bun)\s+(?:install|i|ci|add)\b/i.test(String(command || ""));
+}
+
+function commandLooksLikeVerification(command, info) {
+  const text = String(command || "");
+  if (info?.verify && text.includes(info.verify)) return true;
+  return (
+    /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|test|lint|typecheck|check)\b/i.test(text) ||
+    /\b(?:vite|next|tsc|webpack|rollup|esbuild)\b[^\n]*\b(?:build|check)\b/i.test(text)
+  );
+}
+
+// Shell commands that only inspect files do not invalidate the read cache. If
+// we clear it after Get-Content/cat/etc., the agent can loop between shell and
+// read forever because every read looks new. Err on the side of "may write"
+// for unrecognized commands and any redirection/mutating verb.
+function shellLooksReadOnly(command) {
+  const text = String(command || "").trim();
+  if (!text) return false;
+  // Redirection can create or overwrite files even when the command itself is
+  // a reader. Treat both output and input redirection as a write for safety.
+  const redirects = /(?:^|[^>])>{1,2}(?:[^>]|$)|(?:^|[^<])<{1,2}(?:[^<]|$)/;
+  // Long-form writers, package managers, git mutations, and script APIs.
+  const writes =
+    /\b(?:Set-Content|Add-Content|Clear-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Set-Item|Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|npm\s+(?:install|i|ci|add|remove|uninstall|update|upgrade)|pnpm\s+(?:install|add|remove|update|upgrade)|yarn\s+(?:install|add|remove|upgrade)|bun\s+(?:install|add|remove|update)|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|test|lint|typecheck|check)|git\s+(?:add|commit|checkout|switch|restore|reset|clean|apply|merge|rebase|pull|push|clone|rm|mv|stash|am|cherry-pick|revert|submodule|worktree)|writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|unlink|unlinkSync|rename|renameSync|copyFile|copyFileSync|mkdirSync|rmSync|os\.remove|os\.rmdir|os\.unlink|shutil\.rmtree|fs\.(?:writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|rename|renameSync|copyFile|copyFileSync|mkdir|mkdirSync|createWriteStream)|Tee-Object|WriteAllText|WriteAllBytes|AppendAllText|write_text|write_bytes|open\s*\([^)\n]*['"][wa]|sed\s+-i|perl\s+-pi)\b/i;
+  // Short Unix/cmd verbs only count at a command position. This avoids
+  // treating names like README.md, foo.rm, or move.html as mutations.
+  const shortCommand =
+    /(?:^|[;&|]\s*|\b(?:sudo|do)\s+)(?:mkdir|md|rmdir|del|erase|rm|mv|cp|copy|move|touch|tee|truncate|chmod|chown|ln|install)\b/i;
+  const wrappedCommand =
+    /\b(?:cmd(?:\.exe)?\s+\/c|(?:\/bin\/)?(?:bash|sh|zsh)|powershell|pwsh)\b[^\n]*?\s(?:-c|-Command)\s+["']?(?:mkdir|md|rmdir|del|erase|rm|mv|cp|copy|move|touch|tee|truncate|chmod|chown|ln|install)\b/i;
+  const systemInstall =
+    /\b(?:apt|apt-get|pip|pip3|winget|choco|scoop)\s+(?:install|add|remove|uninstall|update|upgrade)\b/i;
+  const download =
+    /\b(?:curl|wget)\b[^\n]*(?:\s-o(?:\s|$)|\s-O(?:\s|$)|--output|--remote-name)\b/i;
+  if (
+    redirects.test(text) ||
+    writes.test(text) ||
+    shortCommand.test(text) ||
+    wrappedCommand.test(text) ||
+    systemInstall.test(text) ||
+    download.test(text)
+  ) {
+    return false;
+  }
+  return /\b(?:Get-Content|Get-ChildItem|Get-Item|Get-ItemProperty|Get-FileHash|Get-Location|Test-Path|Resolve-Path|Split-Path|Join-Path|Select-String|Measure-Object|Compare-Object|Format-Table|Format-List|Out-String|Write-Output|Write-Host|echo|printf|cat|type|dir|ls|gci|gc|head|tail|grep|rg|findstr|where|which|pwd|git\s+(?:status|diff|log|show|rev-parse|branch|remote|config|ls-files|blame|grep)|node\s+--version|npm\s+--version|pnpm\s+--version|yarn\s+--version|bun\s+--version)\b/i.test(
+    text
+  );
+}
+
+function normalizeShellCommand(command) {
+  return String(command || "").replace(/\s+/g, " ").trim();
+}
+
+function buildImagePrompt({
+  request,
+  root,
+  allowOutsideReads,
+  allowOutsideWrites,
+  tree,
+  attachments,
+  attachedNames,
+  readContext,
+  userAnswers,
+  completed,
+  actionHistory,
+  latest,
+  step,
+  maxSteps,
+  staged,
+  plan,
+  applied,
+  projectHint,
+  projectInstructions = "",
+  nonce,
+  maxPromptChars,
+  allowShell,
+  permissionMode = "ask"
+}) {
+  const limit =
+    Math.min(MAX_IMAGE_PROMPT_CHARS, maxPromptChars) - IMAGE_QUESTION_PREFIX.length;
+  const stagedText = staged.size
+    ? [...staged.values()]
+        .map((change) => `${change.rel} (${change.isNew ? "new" : "modified"})`)
+        .join("\n")
+    : "(none)";
+  const completedText = completed?.length
+    ? completed
+        .slice(-3)
+        .map((item) => `- ${clip(item.request, 100)} -> ${clip(item.summary || "", 120)}`)
+        .join("\n")
+    : "(none)";
+  const historyText = actionHistory.length
+    ? actionHistory.slice(-8).join("\n")
+    : "(none)";
+  const answersText = userAnswers?.length
+    ? userAnswers
+        .slice(-4)
+        .map(
+          (item, index) =>
+            `- Q${index + 1}: ${clip(item.question, 180)}\n  A: ${clip(item.answer, 600)}`
+        )
+        .join("\n")
+    : "";
+  const planText = plan?.length
+    ? plan.map((item, index) => `${index + 1}. ${item}`).join("\n")
+    : "(not set)";
+  const appliedText = applied?.length ? applied.join("\n") : "(none)";
+  const absoluteReadExample = allowOutsideReads
+    ? ` or {"action":"read","path":"C:\\\\Users\\\\HP\\\\notes.txt","nonce":"NONCE"}`
+    : "";
+  const shellExample = allowShell
+    ? `\n14. {"action":"shell","command":"dir","nonce":"NONCE"}`
+    : "";
+  const doneNumber = allowShell ? 15 : 14;
+  const permissionText =
+    permissionMode === "plan"
+      ? "- READ-ONLY. Inspect and plan only; do not emit write, edit, mkdir, move, trash, shell, or apply."
+      : permissionMode === "accept-edits"
+        ? "- Workspace writes and edits are applied automatically. mkdir/move/trash are allowed; shell still asks."
+        : permissionMode === "full"
+          ? "- Full access: no approval prompts for writes, mkdir/move/trash, or shell. Path guards still apply."
+          : "- Writes and edits are staged and applied after approval; trash and shell ask first; mkdir and simple moves are allowed.";
+  const shellRule = allowShell
+    ? "- Shell is enabled with the user's full permissions. Prefer non-destructive commands and never print secrets."
+    : "- Shell is disabled; do not emit a shell action.";
+  const accessRule = allowOutsideWrites
+    ? "- Absolute reads and staged write/edit actions are allowed outside the workspace. No UNC paths, symlinks, or secret paths."
+    : allowOutsideReads
+      ? "- Absolute paths are allowed for read-only inspection. Staged writes/edits must stay inside the workspace. No secret paths."
+      : "- Keep reads and writes inside the workspace. No absolute paths, \"..\", or secret paths.";
+
+  let treeText = clip(tree, 600);
+  let attachmentsText = clip(
+    attachments || `Images attached natively: ${attachedNames || "(none)"}`,
+    1400
+  );
+  let contextText = clip(readContext, 2200);
+  let latestText = clip(latest, 1000);
+  let requestText = clip(request, 1200);
+  let completedClip = clip(completedText, 250);
+  let historyClip = clip(historyText, 500);
+  let answersClip = clip(answersText, 700);
+  let planClip = clip(planText, 400);
+  let appliedClip = clip(appliedText, 250);
+  let projectClip = clip(projectHint || "(none)", 500);
+  let instructionsClip = clip(projectInstructions || "(none)", 700);
+
+  const make = () => `${IMAGE_QUESTION_PREFIX}You are aimode-code, a careful local coding agent.
+The user attached one or more images to this message. You can see them directly; use them as the primary visual reference.
+
+Absolute workspace root: ${root}
+Permission mode: ${permissionMode}
+${permissionText}
+Workspace tree (relative paths):
+${treeText}
+
+Attachments and text supplied with this message:
+${attachmentsText}
+
+Files read or staged in this request:
+${contextText || "(none)"}
+
+Staged changes so far:
+${clip(stagedText, 300)}
+
+Current plan:
+${planClip}
+
+Applied changes so far:
+${appliedClip}
+
+Project workflow:
+${projectClip}
+
+Project instructions (standing rules; follow unless they conflict with permissions or safety):
+${instructionsClip}
+
+Earlier requests in this session:
+${completedClip}
+
+Previous actions for this request:
+${historyClip}
+
+${answersClip ? `User answers in this request (use these; never repeat a question):\n${answersClip}\n\n` : ""}Latest tool result:
+${latestText || "(none)"}
+
+User request:
+${requestText}
+
+Verification nonce: ${nonce}
+${maxSteps > 0 ? `Step ${step} of ${maxSteps}.` : `Step ${step}.`} Return exactly one JSON object. No markdown fences, no commentary. The object MUST include "nonce":"${nonce}".
+
+Allowed actions (replace NONCE with the nonce):
+1. {"action":"list","path":".","nonce":"NONCE"}
+2. {"action":"stat","path":"src","nonce":"NONCE"}
+3. {"action":"glob","pattern":"**/*.js","path":".","nonce":"NONCE"}
+4. {"action":"grep","pattern":"needle","path":"src","include":"*.js","nonce":"NONCE"}
+5. {"action":"read","path":"src/app.js","nonce":"NONCE"}${absoluteReadExample}
+6. {"action":"write","path":"src/app.js","content":"<entire updated file>","nonce":"NONCE"}
+7. {"action":"edit","path":"src/app.js","old":"exact existing text","new":"replacement text","replaceAll":false,"nonce":"NONCE"}
+8. {"action":"mkdir","path":"notes","recursive":true,"nonce":"NONCE"}
+9. {"action":"move","from":"old.txt","to":"new.txt","overwrite":false,"nonce":"NONCE"}
+10. {"action":"trash","path":"old.txt","nonce":"NONCE"}
+11. {"action":"plan","steps":["inspect","implement","apply and verify"],"nonce":"NONCE"}
+12. {"action":"apply","nonce":"NONCE"}
+13. {"action":"ask","question":"a question for the user","nonce":"NONCE"}${shellExample}
+${doneNumber}. {"action":"done","summary":"what you changed or found, and the verification result","nonce":"NONCE"}
+
+Rules:
+- Inspect the attached image(s) first. If the request is to change code to match a screenshot, describe the visual layout to yourself, then inspect the related files.
+- Use list/read/stat/glob/grep to inspect the actual files. Work in small steps and do not resend unchanged code.
+- Use write for new files or complete rewrites, and edit for a localized exact-match change. A write must contain the complete file. Do not use ellipses or "rest unchanged".
+- Read an existing file completely before write; for edit, copy old exactly, including whitespace. Old must be unique unless replaceAll is true.
+- Use mkdir to create a folder. Never use echo, print, or a shell command to "create" a folder: printing a path does not create it. Use move to rename or relocate, and trash to delete.
+- The CLI verifies every mkdir, move, and trash on disk. Never claim a path was created, moved, or deleted without a verified tool result.
+- Files in "Files read or staged in this request" are current. Do not re-read them to verify or review; re-read only a file or line range not shown. When a complete file is in context, the next action must be edit, write, apply, or done.
+${IMAGE_WORKFLOW_RULES}
+${accessRule}
+${shellRule}
+- TRANSPORT SAFETY: encode every less-than sign as \\u003c and every greater-than sign as \\u003e inside content, old, and new. The CLI decodes them. Never place raw HTML tags in those strings.
+- The CLI validates staged syntax and linked assets before applying. Fix reported problems with a targeted edit or a valid complete write.
+- Do not claim a file was changed until the CLI reports that the diff was applied.
+- Use ask only for a specific blocking decision. When the user answers, use the answer and never repeat the question. When finished, call done.`;
+
+  let prompt = make();
+  const reduce = [
+    () => { latestText = clip(latestText, 700); },
+    () => { contextText = clip(contextText, 1600); },
+    () => { attachmentsText = clip(attachmentsText, 900); },
+    () => { requestText = clip(requestText, 950); },
+    () => { treeText = clip(treeText, 350); },
+    () => {
+      planClip = clip(planClip, 250);
+      appliedClip = clip(appliedClip, 150);
+      projectClip = clip(projectClip, 300);
+      instructionsClip = clip(instructionsClip, 400);
+    },
+    () => {
+      completedClip = clip(completedClip, 120);
+      historyClip = clip(historyClip, 300);
+      answersClip = clip(answersClip, 400);
+    },
+    () => {
+      latestText = clip(latestText, 400);
+      contextText = clip(contextText, 900);
+    }
+  ];
+  for (const shrink of reduce) {
+    if (prompt.length <= limit) break;
+    shrink();
+    prompt = make();
+  }
+  if (prompt.length > limit) {
+    throw new AimodeError(
+      `Image agent context is ${prompt.length} characters; AI Mode's image composer accepts ${limit} after the question wrapper.\n` +
+        "Shorten the request or attach fewer text files. The image itself is reused from the browser-upload cache."
+    );
+  }
+  return prompt;
+}
+
+function buildPrompt({
+  request,
+  root,
+  allowOutsideReads,
+  allowOutsideWrites,
+  tree,
+  git,
+  attachments,
+  attachedNames,
+  attachmentsProvided,
+  readContext,
+  userAnswers,
+  completed,
+  actionHistory,
+  latest,
+  step,
+  maxSteps,
+  staged,
+  plan,
+  applied,
+  projectHint,
+  projectInstructions = "",
+  nonce,
+  maxPromptChars,
+  allowShell,
+  permissionMode = "ask"
+}) {
+  const stagedText = staged.size
+    ? [...staged.values()].map((change) => `${change.rel} (${change.isNew ? "new" : "modified"})`).join("\n")
+    : "(none)";
+  const planText = plan?.length
+    ? plan.map((item, index) => `${index + 1}. ${item}`).join("\n")
+    : "(not set)";
+  const appliedText = applied?.length ? applied.join("\n") : "(none)";
+  const historyText = actionHistory.length
+    ? actionHistory.slice(-12).join("\n")
+    : "(none)";
+  const completedText = completed?.length
+    ? completed
+        .slice(-5)
+        .map(
+          (item) =>
+            `- ${clip(item.request, 120)} -> ${clip(item.summary || "", 160)}` +
+            (item.files?.length ? ` [${item.files.join(", ")}]` : "")
+        )
+        .join("\n")
+    : "(none)";
+  let answersText = userAnswers?.length
+    ? userAnswers
+        .slice(-4)
+        .map(
+          (item, index) =>
+            `- Q${index + 1}: ${clip(item.question, 180)}\n  A: ${clip(item.answer, 600)}`
+        )
+        .join("\n")
+    : "";
+  const absoluteListExample = allowOutsideReads
+    ? ` or {"action":"list","path":"C:\\\\Users\\\\HP","nonce":"NONCE"}`
+    : "";
+  const absoluteReadExample = allowOutsideReads
+    ? ` or {"action":"read","path":"C:\\\\Users\\\\HP\\\\notes.txt","nonce":"NONCE"}`
+    : "";
+  const shellExample = allowShell
+    ? `\n14. {"action":"shell","command":"dir","nonce":"NONCE"} or {"action":"shell","command":"npm test","cwd":"C:\\\\Users\\\\HP\\\\project","timeout":300000,"nonce":"NONCE"}`
+    : "";
+  const doneNumber = allowShell ? 15 : 14;
+  const shellRules = allowShell
+    ? `- Shell access is ENABLED. Commands run with the user's full permissions, are not sandboxed, and their output is sent to Google AI Mode. Use shell for builds, tests, git, package installs, and inspection that list/read cannot do. Prefer non-destructive commands; never run a destructive command (delete, format, reset --hard, force push, shutdown) unless the user explicitly asked for it.
+- Never print secrets (keys, tokens, passwords, .env contents). Command output is redacted, but avoid dumping them anyway.
+- After a shell command changes files, the CLI clears its read cache; read a file again before writing it.`
+    : `- Shell access is DISABLED for this run. Do not emit a shell action. If a command is truly required, use ask and tell the user to enable it with /shell on or --allow-shell.`;
+  const make = (latestText, contextText) => `You are aimode-code, a careful local coding agent.
+You cannot access the filesystem directly. The local CLI executes the JSON actions you return.${
+    allowShell ? " Shell commands are available because the user enabled them." : ""
+  }
+
+Absolute workspace root: ${root}
+Machine: ${osPlatform()} ${osRelease()}; host: ${hostname()}; home: ${homedir()}
+Workspace tree (relative paths):
+${clip(tree, contextText ? 900 : 1800)}
+
+Local machine access:
+${allowOutsideWrites
+  ? `- Reads, stat/glob/grep, writes, edits, mkdir, move, and trash may use absolute paths anywhere on this machine. The user explicitly enabled --allow-outside-writes.
+- Path guards still apply: no UNC paths, no symbolic links, and no likely secret or credential paths.`
+  : allowOutsideReads
+    ? `- Reads and stat/glob/grep may use absolute paths anywhere on this machine, for example C:\\Users\\HP\\Documents.
+- Writes, edits, mkdir, move, and trash are limited to the workspace. If the user wants another project edited, tell them to change the workspace with /root, restart with --root, or opt in with --allow-outside-writes.`
+    : `- Reads and writes are limited to the workspace.`}
+Permission mode: ${permissionMode}
+${
+  permissionMode === "plan"
+    ? "- READ-ONLY. Inspect and plan only; do not emit write, edit, mkdir, move, trash, shell, or apply."
+    : permissionMode === "accept-edits"
+      ? "- Workspace writes and edits are applied automatically. mkdir/move/trash are allowed; shell still asks."
+      : permissionMode === "full"
+        ? "- Full access: no approval prompts for writes, mkdir/move/trash, or shell. Path guards still apply."
+        : "- Writes and edits are staged and applied after approval; trash and shell ask first; mkdir and simple moves are allowed."
+}
+${allowShell
+  ? `- Shell commands are enabled and may run anywhere the user can run commands (absolute cwd allowed). This is full user-level access, not a sandbox.`
+  : `- Shell commands are disabled in this run.`}
+
+Recent git status:
+${clip(git, contextText ? 500 : 1200) || "(not a git repository, or clean)"}
+
+${attachmentsProvided ? `Attached files:\n${clip(attachments, contextText ? 1600 : 3200)}` : `Attached files already provided earlier: ${attachedNames || "(none)"}`}
+
+Files read or staged in this request (treat as current; do not re-read):
+${contextText || "(none)"}
+
+Staged changes so far:
+${clip(stagedText, contextText ? 500 : 700)}
+
+Current plan:
+${clip(planText, contextText ? 500 : 900)}
+
+Applied changes so far:
+${clip(appliedText, contextText ? 300 : 600)}
+
+Project workflow:
+${clip(projectHint || "(none)", contextText ? 500 : 900)}
+
+Project instructions (standing rules from AIMODE.md / AGENTS.md; follow them unless they conflict with permissions or safety):
+${clip(projectInstructions || "(none)", contextText ? 1200 : 3000)}
+
+Completed earlier requests in this session:
+${clip(completedText, contextText ? 400 : 800)}
+
+Previous actions for this request:
+${clip(historyText, contextText ? 700 : 1200)}
+
+${answersText ? `User answers in this request (use these; never repeat a question):\n${clip(answersText, contextText ? 1200 : 2000)}\n\n` : ""}Latest tool result:
+${latestText || "(none)"}
+
+User request:
+${clip(request, 1800)}
+
+Verification nonce: ${nonce}
+${maxSteps > 0 ? `Step ${step} of ${maxSteps}.` : `Step ${step}. There is no fixed step limit; keep going until the request is complete.`} Respond with exactly one JSON object. No markdown fences, no commentary.
+Every action object MUST include "nonce":"${nonce}". Do not use a nonce from another request.
+
+Allowed actions (replace NONCE with the verification nonce above):
+1. {"action":"list","path":".","nonce":"NONCE"}${absoluteListExample}
+2. {"action":"stat","path":"src","nonce":"NONCE"}
+3. {"action":"glob","pattern":"**/*.js","path":".","nonce":"NONCE"}
+4. {"action":"grep","pattern":"needle","path":"src","include":"*.js","nonce":"NONCE"}
+5. {"action":"read","path":"src/app.js","nonce":"NONCE"}${absoluteReadExample}
+6. {"action":"write","path":"src/app.js","content":"<entire updated file>","nonce":"NONCE"}
+7. {"action":"edit","path":"src/app.js","old":"exact existing text","new":"replacement text","replaceAll":false,"nonce":"NONCE"}
+8. {"action":"mkdir","path":"notes","recursive":true,"nonce":"NONCE"}
+9. {"action":"move","from":"old.txt","to":"new.txt","overwrite":false,"nonce":"NONCE"}
+10. {"action":"trash","path":"old.txt","nonce":"NONCE"}
+11. {"action":"plan","steps":["inspect the project","stage the files","apply and install","build, fix, verify"],"nonce":"NONCE"}
+12. {"action":"apply","nonce":"NONCE"}
+13. {"action":"ask","question":"a question for the user","nonce":"NONCE"}${shellExample}
+${doneNumber}. {"action":"done","summary":"what you changed or found, and the verification result","nonce":"NONCE"}
+
+Rules:
+${AGENT_WORKFLOW_RULES}
+- Use list/read to inspect before editing. Read an existing file completely before using write. New files do not need a read. For a targeted edit, read enough of the file to copy the old text exactly, including whitespace; use a line range for large files.
+- Use mkdir to create a folder or directory. Never use echo, print, or a shell command to "create" a folder: printing a path does not create it. Use move to rename or relocate, and trash to delete; trash moves the item to a recoverable trash folder.
+- Use stat to check whether a path exists, what type it is, and its size. Use glob to find files by pattern and grep to search file contents, instead of listing the same directory repeatedly.
+- The CLI verifies every mkdir, move, and trash on disk and reports created/existed/moved/removed. A folder or rename is real only when that result says it is verified. Never claim a path was created, moved, or deleted without that result.
+- Use edit for localized changes and write for new files or whole-file rewrites. edit replaces an exact match; old must be unique unless replaceAll is true. Do not use ellipses or "rest unchanged" in old or new.
+- When editing multiple files, work in small steps: stage one file, then move to the next file. Returning to a file is fine when a materially different revision is needed.
+- For read-only analysis, read the files you need; their contents stay in the read context above.
+- Files shown in "Files read or staged in this request" are the current content. Do not re-read them to verify, to review, or because the user reports a UI problem; use the content already shown. Re-read only a file that is not in that section, or a line range that was shortened or omitted. When a file is already complete in context, the next action must be edit, write, apply, or done.
+- Do not list the same directory repeatedly; its listing is already in "Latest tool result" or the workspace tree.
+- You may stage a file more than once, but each revision must be materially different. Once it is staged, move on to apply and verification.
+- If the user says an element is missing, the page is blank/broken, or asks you to review, first find the actual cause. Check that HTML tags are closed, that the linked CSS/JS files exist, and that IDs/classes used by JavaScript exist in the HTML. Never fix a UI report by rewriting the same file with identical content.
+- TRANSPORT SAFETY: Google AI Mode deletes raw HTML tags from replies before the CLI can read them. In every "content", "old", and "new" string, encode each less-than sign as \\u003c and each greater-than sign as \\u003e. The CLI decodes these back to < and > before matching or writing. Example content fragment: \\u003cdiv class=\\"box\\"\\u003eHi\\u003c/div\\u003e. Apply this to HTML, CSS, and JavaScript. Never place raw HTML tags inside content, old, or new.
+- Use ask only when a specific missing decision blocks all progress. If the request is vague or is only a greeting, inspect the workspace and explain what you found through done.summary instead of asking a generic "How can I help?" question.
+- When the user answers, use that answer. Never repeat a question that is already answered in "User answers in this request".
+- A write must contain the complete file. An edit must contain the exact existing old text and the complete replacement for that span. Never send a diff, a partial file, an ellipsis, or "rest unchanged".
+- Escape backslashes in every JSON string, including summary and question. Write a Windows path as "C:\\\\Users\\\\HP" (two backslash characters per separator), or use forward slashes.
+- Preserve unrelated code and formatting. Make only the requested change.
+- Do not stop early because of a step count. Finish the requested edits, apply them, verify them, then call done.
+${allowOutsideWrites
+  ? `- Absolute paths are allowed for reads, stat/glob/grep, writes, edits, mkdir, move, and trash outside the workspace because --allow-outside-writes is enabled. Prefer relative paths for workspace files.
+- Never use a UNC network path, a symbolic link, or a secret path (.env, keys, .git, .ssh).`
+  : allowOutsideReads
+    ? `- Use relative paths for workspace files. Absolute paths are allowed for read-only inspection outside the workspace (read, stat, glob, grep).
+- Writes, edits, mkdir, move, and trash outside the workspace are refused; do not try them.
+- Never use ".." to leave the workspace for reads, and never use secret paths (.env, keys, .git, .ssh).`
+    : `- Use relative paths inside the workspace. Never use absolute paths, "..", or secret paths (.env, keys, .git, .ssh).`}
+${shellRules}
+- Do not claim files were changed until the CLI reports that the diff was applied. The CLI stages writes and applies them after the user approves the diff; apply does this during the run.
+- Do not claim a folder, rename, or deletion until the CLI reports a verified filesystem action. The summary must match the verified tool results.
+- If context is missing, read more or ask. When the edits are staged and verified, use done. If verification is impossible, explain why in done.summary.
+- The CLI validates staged JavaScript, JSON, HTML structure, linked CSS/JS paths, and CSS braces before applying. If validation fails, fix the reported file with a targeted edit or complete valid content, then call done again. Do not repeat the same invalid content.
+- If the request is a question rather than an edit, answer through done.summary.`;
+
+  let latestText = latest;
+  let contextText = readContext;
+  let prompt = make(latestText, contextText);
+  if (prompt.length > maxPromptChars && latestText && latestText.length > 800) {
+    const excess = prompt.length - maxPromptChars;
+    latestText = clip(latestText, Math.max(800, latestText.length - excess - 100));
+    prompt = make(latestText, contextText);
+  }
+  if (prompt.length > maxPromptChars && contextText) {
+    const excess = prompt.length - maxPromptChars;
+    const shorter = clip(contextText, Math.max(0, contextText.length - excess - 80));
+    contextText = `${shorter}\n(read context shortened to fit the prompt; work one file at a time)`;
+    prompt = make(latestText, contextText);
+  }
+  if (prompt.length > maxPromptChars && projectInstructions) {
+    const excess = prompt.length - maxPromptChars;
+    projectInstructions = clip(
+      projectInstructions,
+      Math.max(0, projectInstructions.length - excess - 80)
+    );
+    prompt = make(latestText, contextText);
+  }
+  if (prompt.length > maxPromptChars && answersText) {
+    const excess = prompt.length - maxPromptChars;
+    answersText = clip(answersText, Math.max(0, answersText.length - excess - 80));
+    prompt = make(latestText, contextText);
+  }
+  if (prompt.length > maxPromptChars) {
+    throw new AimodeError(
+      `Agent context is ${prompt.length} characters; the limit is ${maxPromptChars}.\n` +
+        "Use @file less often, read line ranges, or raise --max-prompt-chars."
+    );
+  }
+  return prompt;
+}
+
+function colorizeDiff(diff) {
+  if (!diff) return "";
+  return diff
+    .split("\n")
+    .map((line) => {
+      if (line.startsWith("+++") || line.startsWith("---")) return bold(line);
+      if (line.startsWith("@@")) return cyan(line);
+      if (line.startsWith("+")) return green(line);
+      if (line.startsWith("-")) return red(line);
+      return dim(line);
+    })
+    .join("\n");
+}
+
+function diffBody(diff) {
+  return String(diff || "")
+    .split("\n")
+    .filter((line) => !line.startsWith("--- ") && !line.startsWith("+++ "))
+    .join("\n");
+}
+
+function printAssistantSummary(summary) {
+  if (!summary) return;
+  console.log();
+  console.log(`  ${dim(glyph.top + glyph.rule)} ${accent("assistant")}`);
+  console.log(indentBlock(summary, `  ${dim(glyph.bar)} `));
+  console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
+}
+
+function printChanges(changes) {
+  if (!changes.length) {
+    uiNote("no file changes");
+    return;
+  }
+  console.log(
+    `  ${accent("changes")} ${dim(`${glyph.dot} ${changes.length} file${changes.length === 1 ? "" : "s"}`)}`
+  );
+  for (const change of changes) {
+    const label = change.newFile ? "new" : "modified";
+    console.log(
+      `  ${dim(glyph.bar)} ${blue(change.path)} ${dim(label)} ${green(`+${change.additions}`)} ${red(`-${change.deletions}`)}`
+    );
+  }
+  for (const change of changes) {
+    const label = change.newFile ? "new file" : "modified";
+    console.log();
+    console.log(
+      `  ${dim(glyph.top + glyph.rule)} ${bold(change.path)} ${dim(`${label} ${glyph.dot} +${change.additions} -${change.deletions}`)}`
+    );
+    console.log(indentBlock(colorizeDiff(diffBody(change.diff)), "  "));
+    console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
+  }
+}
+
+function cleanGitDiff(diff, rel, isNew) {
+  const lines = String(diff).replace(/\r\n?/g, "\n").split("\n");
+  const hunkStart = lines.findIndex((line) => line.startsWith("@@"));
+  const body =
+    hunkStart >= 0
+      ? lines.slice(hunkStart).join("\n").trimEnd()
+      : "@@ no textual hunks (only line endings or a byte-order mark may differ) @@";
+  const oldHeader = isNew ? "/dev/null" : `a/${rel}`;
+  return `--- ${oldHeader}\n+++ b/${rel}\n${body}`;
+}
+
+async function makeDiff(change, workDir) {
+  const ext = extname(change.rel) || ".txt";
+  const unique = randomUUID();
+  const oldPath = join(workDir, `old-${unique}${ext}`);
+  const newPath = join(workDir, `new-${unique}${ext}`);
+  await Promise.all([
+    writeFile(oldPath, change.originalText ?? "", "utf8"),
+    writeFile(newPath, change.newText ?? "", "utf8")
+  ]);
+  try {
+    const result = await execFileAsync(
+      "git",
+      ["diff", "--no-index", "--no-color", "--unified=3", "--", oldPath, newPath],
+      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, windowsHide: true }
+    );
+    return cleanGitDiff(result.stdout, change.rel, change.isNew);
+  } catch (error) {
+    if (error?.code === 1 && error?.stdout) {
+      return cleanGitDiff(error.stdout, change.rel, change.isNew);
+    }
+    const detail = String(error?.stderr || error?.message || error).trim();
+    throw new AimodeError(`Could not produce a diff; refusing to continue.\n${detail}`, 4);
+  }
+}
+
+function diffStat(diff) {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of String(diff || "").split("\n")) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) additions += 1;
+    else if (line.startsWith("-")) deletions += 1;
+  }
+  return { additions, deletions };
+}
+
+async function validateSyntax(staged, workDir, noCheck) {
+  if (noCheck) return;
+  for (const change of staged.values()) {
+    const ext = extname(change.rel).toLowerCase();
+    const text = change.newText.replace(/^\uFEFF/, "");
+    if (ext === ".json") {
+      try {
+        JSON.parse(text);
+      } catch (error) {
+        throw new AimodeError(
+          `Proposed JSON is invalid: ${change.rel}\n${error.message}\n` +
+            "Fix it with a complete write or a targeted edit, or use --no-check for JSONC."
+        );
+      }
+    }
+    if ([".js", ".mjs", ".cjs"].includes(ext)) {
+      const isModule = ext === ".mjs" || /\b(?:import|export)\b/.test(text);
+      const checkExt = isModule ? ".mjs" : ".cjs";
+      const checkPath = join(workDir, `check-${randomUUID()}${checkExt}`);
+      await writeFile(checkPath, text, "utf8");
+      try {
+        await execFileAsync(process.execPath, ["--check", checkPath], {
+          encoding: "utf8",
+          timeout: 15000,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true
+        });
+      } catch (error) {
+        const detail = String(error?.stderr || error?.stdout || error?.message || error).trim();
+        throw new AimodeError(
+          `Proposed JavaScript failed syntax validation: ${change.rel}\n${detail}\n` +
+            "Fix it with a complete write or a targeted edit, or use --no-check for JSX."
+        );
+      } finally {
+        await unlink(checkPath).catch(() => {});
+      }
+    }
+  }
+}
+
+const HTML_VOID_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+  "param", "source", "track", "wbr"
+]);
+// Structural tags must have a matching closing tag. Optional-close tags such
+// as p/li/td are deliberately excluded so valid HTML is not rejected.
+const HTML_STRUCTURAL_TAGS = new Set([
+  "html", "head", "body", "main", "div", "section", "article", "aside",
+  "header", "footer", "nav", "form", "label", "button", "script", "style",
+  "select", "textarea", "title", "svg", "canvas", "video", "audio", "iframe",
+  "template", "details", "summary", "dialog", "span", "a", "h1", "h2", "h3",
+  "h4", "h5", "h6", "table"
+]);
+
+function lineAt(text, index) {
+  return String(text).slice(0, Math.max(0, index)).split("\n").length;
+}
+
+function findTagEnd(text, start) {
+  let quote = "";
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") return i;
+  }
+  return -1;
+}
+
+function htmlStructureIssues(rel, text) {
+  const issues = [];
+  const stack = [];
+  let i = 0;
+  while (i < text.length) {
+    const lt = text.indexOf("<", i);
+    if (lt < 0) break;
+    if (text.startsWith("<!--", lt)) {
+      const end = text.indexOf("-->", lt + 4);
+      i = end < 0 ? text.length : end + 3;
+      continue;
+    }
+    if (text.startsWith("<![CDATA[", lt)) {
+      const end = text.indexOf("]]>", lt + 9);
+      i = end < 0 ? text.length : end + 3;
+      continue;
+    }
+    if (text.startsWith("<!", lt) || text.startsWith("<?", lt)) {
+      const end = findTagEnd(text, lt);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    const match = text.slice(lt).match(/^<(\/?)([a-zA-Z][\w:-]*)/);
+    if (!match) {
+      i = lt + 1;
+      continue;
+    }
+    const end = findTagEnd(text, lt);
+    const closing = match[1] === "/";
+    const name = match[2].toLowerCase();
+    const line = lineAt(text, lt);
+    if (end < 0) {
+      if (HTML_STRUCTURAL_TAGS.has(name)) {
+        issues.push(`Incomplete <${name}> tag at line ${line}`);
+      }
+      break;
+    }
+    const raw = text.slice(lt, end + 1);
+    const selfClosing = /\/\s*>$/.test(raw) || HTML_VOID_TAGS.has(name);
+    i = end + 1;
+
+    if (closing) {
+      let found = -1;
+      for (let index = stack.length - 1; index >= 0; index -= 1) {
+        if (stack[index].name === name) {
+          found = index;
+          break;
+        }
+      }
+      if (found < 0) {
+        if (HTML_STRUCTURAL_TAGS.has(name)) {
+          issues.push(`Unexpected closing </${name}> at line ${line}`);
+        }
+        continue;
+      }
+      for (let index = stack.length - 1; index > found; index -= 1) {
+        if (HTML_STRUCTURAL_TAGS.has(stack[index].name)) {
+          issues.push(
+            `<${stack[index].name}> opened at line ${stack[index].line} is not closed ` +
+              `before </${name}> at line ${line}`
+          );
+        }
+      }
+      stack.length = found;
+      continue;
+    }
+    if (selfClosing) continue;
+    if (name === "script" || name === "style") {
+      const closeRe = new RegExp(`</${name}\\s*>`, "ig");
+      closeRe.lastIndex = i;
+      const closeMatch = closeRe.exec(text);
+      if (!closeMatch) {
+        issues.push(`<${name}> opened at line ${line} is not closed`);
+        i = text.length;
+      } else {
+        i = closeMatch.index + closeMatch[0].length;
+      }
+      continue;
+    }
+    stack.push({ name, line });
+  }
+  for (const item of stack) {
+    if (HTML_STRUCTURAL_TAGS.has(item.name)) {
+      issues.push(`<${item.name}> opened at line ${item.line} is not closed`);
+    }
+  }
+  return issues.slice(0, 12);
+}
+
+function cssStructureIssues(rel, text) {
+  const issues = [];
+  let depth = 0;
+  let quote = "";
+  let comment = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (comment) {
+      if (ch === "*" && next === "/") {
+        comment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      comment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") {
+      depth += 1;
+      continue;
+    }
+    if (ch === "}") {
+      depth -= 1;
+      if (depth < 0) {
+        issues.push(`CSS has an extra closing brace } at line ${lineAt(text, i)}`);
+        depth = 0;
+      }
+    }
+  }
+  if (quote) issues.push("CSS has an unterminated string");
+  if (comment) issues.push("CSS has an unterminated comment");
+  if (depth > 0) issues.push(`CSS has ${depth} unclosed block${depth === 1 ? "" : "s"} {`);
+  const artifact = /\\[ \t]+[nrt]\b/.exec(text);
+  if (artifact) {
+    issues.push(
+      `CSS contains a literal escaped-newline artifact at line ${lineAt(text, artifact.index)}; ` +
+        'replace "}\\ n" with a real closing brace and newline'
+    );
+  }
+  return issues;
+}
+
+function isExternalReference(value) {
+  return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#|data:|mailto:|tel:)/i.test(value);
+}
+
+async function referencedAssetIssues(change, workDir, staged) {
+  const issues = [];
+  const text = change.newText;
+  const absoluteRel = isAbsolute(change.rel) || /^[A-Za-z]:[\\/]/.test(change.rel);
+  const baseDir = absoluteRel ? dirname(change.rel) : dirname(join(workDir, change.rel));
+  const stagedTargets = new Set(
+    [...staged.values()].map((item) => keyFor(item.target))
+  );
+  const referenceRe = /<(?:link|script)\b[^>]*>/gi;
+  let match;
+  while ((match = referenceRe.exec(text))) {
+    const raw = match[0];
+    const tagName = (raw.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+    const attrMatch = raw.match(
+      /\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+    );
+    if (!attrMatch) continue;
+    const value = String(attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? "").trim();
+    if (!value || isExternalReference(value)) continue;
+    const cleanValue = value.split(/[?#]/)[0];
+    if (!cleanValue) continue;
+    // A root-relative web path such as Vite's /src/main.jsx means the project
+    // root, not the filesystem drive root. Keep ordinary relative paths
+    // relative to the HTML file.
+    const target =
+      !absoluteRel && /^\/(?!\/)/.test(cleanValue)
+        ? resolve(workDir, `.${cleanValue}`)
+        : resolve(baseDir, cleanValue);
+    if (stagedTargets.has(keyFor(target))) continue;
+    const rel = isInside(workDir, target)
+      ? toPosix(relative(workDir, target))
+      : target;
+    try {
+      await stat(target);
+    } catch {
+      issues.push(`<${tagName}> references ${value}, but ${rel} does not exist`);
+    }
+  }
+  return issues;
+}
+
+async function validateStaged(staged, workDir, noCheck, root = workDir) {
+  if (noCheck) return;
+  const issues = [];
+  let syntaxDetail = "";
+  try {
+    await validateSyntax(staged, workDir, noCheck);
+  } catch (error) {
+    syntaxDetail = String(error?.message || error);
+    issues.push(syntaxDetail);
+  }
+  let hasHtmlStructureIssue = false;
+  for (const change of staged.values()) {
+    const ext = extname(change.rel).toLowerCase();
+    if (ext === ".html" || ext === ".htm") {
+      const htmlIssues = htmlStructureIssues(change.rel, change.newText);
+      if (htmlIssues.length) {
+        hasHtmlStructureIssue = true;
+        for (const issue of htmlIssues) issues.push(`${change.rel}: ${issue}`);
+      }
+      const assetIssues = await referencedAssetIssues(change, root, staged);
+      if (assetIssues.length) {
+        for (const issue of assetIssues) issues.push(`${change.rel}: ${issue}`);
+      }
+    } else if (ext === ".css") {
+      for (const issue of cssStructureIssues(change.rel, change.newText)) {
+        issues.push(`${change.rel}: ${issue}`);
+      }
+    }
+  }
+  if (!issues.length) return;
+  const transportHint = hasHtmlStructureIssue
+    ? "\nTransport note: Google may have deleted raw HTML tags from your last reply. " +
+      "In the next write, encode every < as \\u003c and every > as \\u003e inside content; " +
+      "the CLI decodes them back."
+    : "";
+  const headline = clip(issues[0], 320);
+  throw new AimodeError(
+    `Staged files failed validation: ${headline}\n${issues.slice(0, 16).join("\n")}${transportHint}`
+  );
+}
+
+async function backupName(target) {
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\..+$/, "")
+    .replace("T", "-");
+  const base = `${target}.bak-${stamp}`;
+  let candidate = base;
+  for (let i = 1; i < 1000; i += 1) {
+    try {
+      await stat(candidate);
+      candidate = `${base}-${i}`;
+    } catch (error) {
+      if (error?.code === "ENOENT") return candidate;
+      throw new AimodeError(`Could not check backup path: ${error.message}`, 4);
+    }
+  }
+  throw new AimodeError("Could not find an unused backup filename.", 4);
+}
+
+async function assertUnchanged(target, expectedBytes) {
+  let current;
+  try {
+    current = await readFile(target);
+  } catch (error) {
+    throw new AimodeError(`The target is no longer readable: ${target}\n${error.message}`, 4);
+  }
+  if (!current.equals(expectedBytes)) {
+    throw new AimodeError(
+      `The file changed after the agent read it: ${target}\n` +
+        "Re-run the request so the agent sees the current content.",
+      4
+    );
+  }
+}
+
+async function renameWithRetry(source, target) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await rename(source, target);
+      return;
+    } catch (error) {
+      if (!["EPERM", "EBUSY", "EACCES"].includes(error?.code) || attempt === 4) throw error;
+      await sleep(150 * (attempt + 1));
+    }
+  }
+}
+
+async function applyChanges(staged, workDir) {
+  const changes = [...staged.values()];
+  const prepared = [];
+  const applied = [];
+
+  try {
+    for (const change of changes) {
+      if (change.isNew) {
+        try {
+          await lstat(change.target);
+          throw new AimodeError(`Refusing to overwrite a file created during the edit: ${change.rel}`, 4);
+        } catch (error) {
+          if (error instanceof AimodeError) throw error;
+          if (error?.code !== "ENOENT") {
+            throw new AimodeError(`Cannot verify new file target: ${change.rel}\n${error.message}`, 4);
+          }
+        }
+      } else {
+        await assertUnchanged(change.target, change.originalBytes);
+      }
+      const backup = change.isNew ? null : await backupName(change.target);
+      if (backup) await copyFile(change.target, backup);
+      if (change.isNew) {
+        const parent = dirname(change.target);
+        await mkdir(parent, { recursive: true });
+        const realParent = await realpath(parent);
+        if (keyFor(realParent) !== keyFor(parent)) {
+          throw new AimodeError(
+            `The parent directory of ${change.rel} changed after staging. Re-run the request.`,
+            4
+          );
+        }
+      }
+      const temp = join(
+        dirname(change.target),
+        `.${basename(change.target)}.aimode-${process.pid}-${randomUUID().slice(0, 8)}.tmp`
+      );
+      await writeFile(temp, change.newBytes);
+      if (!change.isNew && change.mode) await chmod(temp, change.mode).catch(() => {});
+      prepared.push({ ...change, backup, temp });
+    }
+
+    for (const item of prepared) {
+      if (item.isNew) {
+        try {
+          await lstat(item.target);
+          throw new AimodeError(`Refusing to overwrite a file created during the edit: ${item.rel}`, 4);
+        } catch (error) {
+          if (error instanceof AimodeError) throw error;
+          if (error?.code !== "ENOENT") {
+            throw new AimodeError(`Cannot re-check new file target: ${item.rel}\n${error.message}`, 4);
+          }
+        }
+      } else {
+        await assertUnchanged(item.target, item.originalBytes);
+      }
+      await renameWithRetry(item.temp, item.target);
+      applied.push(item);
+    }
+
+    for (const item of prepared) {
+      const after = await readFile(item.target);
+      if (!after.equals(item.newBytes)) {
+        throw new AimodeError(`Verification after writing failed: ${item.rel}`, 4);
+      }
+    }
+
+    return prepared.map((item) => ({
+      rel: item.rel,
+      target: item.target,
+      backup: item.backup,
+      isNew: item.isNew,
+      originalBytes: item.originalBytes,
+      newBytes: item.newBytes
+    }));
+  } catch (error) {
+    const restoreErrors = [];
+    for (const item of [...applied].reverse()) {
+      try {
+        if (item.isNew) await unlink(item.target);
+        else await copyFile(item.backup, item.target);
+      } catch (restore) {
+        restoreErrors.push(`${item.rel}: ${restore.message}`);
+      }
+    }
+    for (const item of prepared) {
+      await unlink(item.temp).catch(() => {});
+    }
+    const suffix = restoreErrors.length
+      ? `\nRollback also failed for:\n${restoreErrors.join("\n")}`
+      : "\nPrevious files were restored.";
+    throw new AimodeError(`Apply failed: ${error.message}${suffix}`, 4);
+  }
+}
+
+async function assertRestorableTarget(change) {
+  let info;
+  try {
+    info = await lstat(change.target);
+  } catch (error) {
+    throw new AimodeError(
+      `Cannot undo because ${change.rel} is missing or unreadable.\n${error.message}`
+    );
+  }
+  if (info.isSymbolicLink()) {
+    throw new AimodeError(`Refusing to undo through a symbolic link: ${change.rel}`);
+  }
+  if (!info.isFile()) {
+    throw new AimodeError(`Refusing to undo a path that is not a regular file: ${change.rel}`);
+  }
+  const parent = await realpath(dirname(change.target)).catch(() => "");
+  if (!parent || keyFor(parent) !== keyFor(dirname(change.target))) {
+    throw new AimodeError(`Refusing to undo through a changed directory: ${change.rel}`);
+  }
+}
+
+async function undoChanges(lastApply) {
+  if (!lastApply || !lastApply.changes.length) {
+    throw new AimodeError("Nothing to undo in this session.");
+  }
+  for (const change of lastApply.changes) {
+    await assertRestorableTarget(change);
+    let current;
+    try {
+      current = await readFile(change.target);
+    } catch (error) {
+      throw new AimodeError(
+        `Cannot undo because ${change.rel} is missing or unreadable.\n${error.message}`
+      );
+    }
+    if (!current.equals(change.newBytes)) {
+      throw new AimodeError(
+        `Refusing to undo: ${change.rel} changed after it was written by aimode.`
+      );
+    }
+    if (!change.isNew) {
+      if (!change.backup) {
+        throw new AimodeError(`Backup missing for ${change.rel}; cannot restore it.`);
+      }
+      let backupInfo;
+      try {
+        backupInfo = await lstat(change.backup);
+      } catch (error) {
+        throw new AimodeError(
+          `Cannot undo because the backup for ${change.rel} is missing or unreadable.\n${error.message}`
+        );
+      }
+      if (!backupInfo.isFile()) {
+        throw new AimodeError(`Cannot undo because the backup for ${change.rel} is not a file.`);
+      }
+    }
+  }
+
+  for (const change of lastApply.changes) {
+    await assertRestorableTarget(change);
+    if (change.isNew) {
+      await unlink(change.target);
+    } else {
+      if (!change.backup) {
+        throw new AimodeError(`Backup missing for ${change.rel}; cannot restore it.`);
+      }
+      await copyFile(change.backup, change.target);
+    }
+    const after = await readFile(change.target).catch(() => null);
+    if (change.isNew) {
+      if (after) throw new AimodeError(`Could not remove new file: ${change.rel}`);
+    } else if (!after || !after.equals(change.originalBytes)) {
+      throw new AimodeError(`Restore verification failed: ${change.rel}`);
+    }
+  }
+  return lastApply.changes.length;
+}
+
+function formatGiB(bytes) {
+  return `${(Number(bytes) / 1024 ** 3).toFixed(1)} GB`;
+}
+
+class Session {
+  constructor(root, options, workDir, io) {
+    this.root = root;
+    this.options = options;
+    this.workDir = workDir;
+    this.io = io;
+    this.attached = new Set();
+    this.images = new Set();
+    this.readRecords = new Map();
+    this.completed = [];
+    this.lastApply = null;
+    this.lastPreview = null;
+    this.staged = new Map();
+    this.allowOutsideReads = options.workspaceOnly !== true;
+    this.allowOutsideWrites =
+      options.allowOutsideWrites === true && options.workspaceOnly !== true;
+    this.allowShell = options.allowShell === true;
+    this.fsActions = [];
+    this.lastPromptChars = 0;
+    this.config = options.config || {};
+    this.permissionMode = normalizePermissionMode(options.mode || this.config.mode) || "ask";
+    this.denyPatterns = (this.config.denyPaths || [])
+      .map((pattern) => globToRegExp(pattern))
+      .filter(Boolean);
+    this.shellAllowPatterns = (this.config.shellAllow || []).map((pattern) => globToRegExp(pattern));
+    this.shellDenyPatterns = (this.config.shellDeny || []).map((pattern) => globToRegExp(pattern));
+    this.id = null;
+    this.createdAt = null;
+    this.sessionFile = null;
+    this.saveQueue = Promise.resolve();
+    this.saveError = "";
+  }
+
+  async startSession() {
+    const dir = sessionDirFor(this.root);
+    await mkdir(dir, { recursive: true });
+    this.id = newSessionId();
+    this.createdAt = new Date().toISOString();
+    this.sessionFile = join(dir, `${this.id}.jsonl`);
+    this.completed = [];
+    await this.appendEvent({
+      type: "session_meta",
+      id: this.id,
+      root: this.root,
+      version: VERSION,
+      mode: this.permissionMode,
+      createdAt: this.createdAt
+    });
+    return { id: this.id, file: this.sessionFile, resumed: false, turns: 0 };
+  }
+
+  async rebindSession() {
+    // Keep the same session id but write future events under the new
+    // workspace. This keeps /root from appending the new project's turns to
+    // the old project's JSONL file, which would make --continue miss them.
+    if (!this.id) return this.startSession();
+    const dir = sessionDirFor(this.root);
+    await mkdir(dir, { recursive: true });
+    this.sessionFile = join(dir, `${this.id}.jsonl`);
+    await this.appendEvent({
+      type: "session_meta",
+      id: this.id,
+      root: this.root,
+      version: VERSION,
+      mode: this.permissionMode,
+      createdAt: this.createdAt
+    });
+    return { id: this.id, file: this.sessionFile, resumed: true, turns: this.completed.length };
+  }
+
+  async resumeSession(idOrLatest) {
+    const found = await findSessionFile(this.root, idOrLatest);
+    const events = parseSessionText(await readFile(found.file, "utf8"));
+    const meta = events.find((event) => event.type === "session_meta") || {};
+    this.id = String(meta.id || found.id);
+    this.createdAt = meta.createdAt || new Date().toISOString();
+    this.sessionFile = found.file;
+    // --continue/--resume must not silently widen a read-only session back to
+    // the default mode. An explicit --mode and a config mode still win.
+    const metaMode = normalizePermissionMode(meta.mode);
+    if (metaMode && !this.options.modeExplicit && !this.config.mode) {
+      this.permissionMode = metaMode;
+    }
+    const results = events.filter((event) => event.type === "result");
+    this.completed = results.slice(-8).map((event) => ({
+      request: event.request || "",
+      summary: event.summary || "",
+      files: Array.isArray(event.files) ? event.files : []
+    }));
+    return {
+      id: this.id,
+      file: found.file,
+      resumed: true,
+      turns: results.length,
+      createdAt: this.createdAt
+    };
+  }
+
+  async appendEvent(event) {
+    if (!this.sessionFile) return;
+    const file = this.sessionFile;
+    const line = `${JSON.stringify({ ...event, at: new Date().toISOString() })}\n`;
+    this.saveQueue = this.saveQueue
+      .then(() => appendFile(file, line, "utf8"))
+      .catch((error) => {
+        this.saveError = error.message;
+      });
+    return this.saveQueue;
+  }
+
+  async beginTurn(request) {
+    await this.appendEvent({ type: "user", request: String(request || "") });
+  }
+
+  async finishTurn(result) {
+    const files = (result.changes || []).map((change) => change.path);
+    await this.appendEvent({
+      type: "result",
+      request: result.request || "",
+      summary: result.summary || "",
+      steps: result.steps || 0,
+      applied: Boolean(result.applied),
+      files,
+      notices: result.notices || [],
+      fsActions: (result.fsActions || []).map((item) => ({
+        action: item.action,
+        path: item.path || item.from || item.pattern || ""
+      }))
+    });
+    if (result.steps > 0 && !result.incomplete) {
+      this.completed.push({ request: result.request || "", summary: result.summary || "", files });
+      if (this.completed.length > 8) this.completed.shift();
+    }
+  }
+
+  async recordError(request, message) {
+    await this.appendEvent({ type: "error", request: String(request || ""), message: String(message || "") });
+  }
+
+  permission(tool) {
+    // plan is an absolute read-only mode. A permission entry must not be able
+    // to turn a write, shell command, or apply back on in a project config.
+    if (this.permissionMode === "plan") {
+      return ["list", "read", "stat", "glob", "grep"].includes(tool) ? "allow" : "deny";
+    }
+    const override = this.config?.permissions?.[tool];
+    if (override === "allow" || override === "ask" || override === "deny") return override;
+    if (this.permissionMode === "full") return "allow";
+    if (tool === "write" || tool === "edit") {
+      return this.permissionMode === "accept-edits" ? "allow" : "ask";
+    }
+    if (tool === "trash" || tool === "shell") return "ask";
+    return "allow";
+  }
+
+  pathAllowed(rel) {
+    const value = String(rel || "");
+    const target = resolve(this.root, value);
+    const normalized = toPosix(relative(this.root, target)).replace(/^\.\//, "");
+    const probes = [
+      value.replace(/\\/g, "/"),
+      target.replace(/\\/g, "/"),
+      normalized
+    ].filter(Boolean);
+    return !this.denyPatterns.some((pattern) =>
+      probes.some((probe) => pattern.test(probe))
+    );
+  }
+
+  assertPathAllowed(rel) {
+    const value = String(rel || "");
+    if (!this.pathAllowed(value)) {
+      throw new AimodeError(
+        `Refusing ${value}: it matches a denyPaths rule in the permission config.`,
+        2,
+        true
+      );
+    }
+  }
+
+  requirePermission(tool, rel) {
+    const permission = this.permission(tool);
+    if (permission === "deny") {
+      throw new AimodeError(
+        `Permission mode "${this.permissionMode}" denies ${tool} actions. ` +
+          "Switch with /mode or --mode, or change permissions in .aimode/config.json.",
+        2,
+        true
+      );
+    }
+    if (rel) this.assertPathAllowed(rel);
+    return permission;
+  }
+
+  shellAllowed(command) {
+    if (!this.shellAllowPatterns.length) return false;
+    return this.shellAllowPatterns.some((pattern) => pattern.test(String(command || "").trim()));
+  }
+
+  shellDenied(command) {
+    if (!this.shellDenyPatterns.length) return false;
+    return this.shellDenyPatterns.some((pattern) => pattern.test(String(command || "").trim()));
+  }
+
+  machineInfo() {
+    const processors = cpus();
+    const cpuModel = processors[0]?.model?.trim() || "(unknown)";
+    return [
+      `workspace: ${this.root}`,
+      `platform:  ${osPlatform()} ${osRelease()}`,
+      `host:      ${hostname()}`,
+      `home:      ${homedir()}`,
+      `cpu:       ${cpuModel} (${processors.length} logical core${processors.length === 1 ? "" : "s"})`,
+      `memory:    ${formatGiB(totalmem())} total, ${formatGiB(freemem())} free`,
+      `node:      ${process.version}`,
+      `reads:     ${this.allowOutsideReads ? "workspace and absolute paths" : "workspace only"}`,
+      `writes:    ${this.allowOutsideWrites ? "workspace, absolute paths (explicit), mkdir/move/trash (verified)" : "workspace only (staged edits, mkdir/move/trash)"}`,
+      `shell:     ${this.allowShell ? "enabled (full user permissions, not sandboxed)" : "disabled"}`
+    ].join("\n");
+  }
+
+  warn(message) {
+    if (!this.options.json) uiWarning(message);
+  }
+
+  async addAttachment(rel) {
+    const target = await readTargetFor(this.root, rel, true, this.allowOutsideReads);
+    if (isImagePath(target.rel)) {
+      const info = await stat(target.target);
+      if (info.size > MAX_IMAGE_BYTES) {
+        throw new AimodeError(
+          `${target.rel} is ${(info.size / 1024 / 1024).toFixed(1)} MB; images must be 20 MB or smaller.`,
+          2,
+          true
+        );
+      }
+      this.images.add(target.rel);
+      return target.rel;
+    }
+    this.attached.add(target.rel);
+    return target.rel;
+  }
+
+  dropAttachment(rel) {
+    const value = stripPathQuotes(rel);
+    if (!value) return false;
+    const absolute = isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value);
+    const candidate = absolute ? resolve(value) : resolve(this.root, value);
+    const candidateKey = keyFor(candidate);
+    for (const collection of [this.attached, this.images]) {
+      for (const item of [...collection]) {
+        const itemAbsolute = isAbsolute(item) || /^[A-Za-z]:[\\/]/.test(item);
+        const itemPath = itemAbsolute ? resolve(item) : resolve(this.root, item);
+        if (keyFor(itemPath) === candidateKey) {
+          collection.delete(item);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  async mentionAttachments(request) {
+    const pattern = /(?:^|\s)@([^\s`"'<>]+)/g;
+    for (const match of request.matchAll(pattern)) {
+      const rel = match[1].replace(/[),.;:!?]+$/, "");
+      try {
+        const added = await this.addAttachment(rel);
+        this.warn(`attached ${added}`);
+      } catch (error) {
+        this.warn(`could not attach ${rel}: ${error.message}`);
+      }
+    }
+  }
+
+  async attachmentText() {
+    if (!this.attached.size && !this.images.size) return "";
+    const parts = [];
+    if (this.images.size) {
+      parts.push(
+        `[Images attached natively to this message: ${[...this.images].join(", ")}]`
+      );
+    }
+    let remaining = 3200;
+    for (const rel of this.attached) {
+      if (remaining <= 0) break;
+      try {
+        const result = await this.readForAgent(rel, undefined, undefined, false);
+        const content = clip(result.content, Math.min(remaining, 1800));
+        parts.push(`--- ${rel}${result.full ? "" : " (partial)"} ---\n${content}`);
+        remaining -= content.length + rel.length + 20;
+      } catch (error) {
+        parts.push(`--- ${rel} (unavailable) ---\n${error.message}`);
+      }
+    }
+    return parts.join("\n\n");
+  }
+
+  async readForAgent(rel, start, end, remember = true) {
+    this.requirePermission("read", rel);
+    const target = await readTargetFor(this.root, rel, true, this.allowOutsideReads);
+    if (isImagePath(target.rel)) {
+      throw new AimodeError(
+        `${target.rel} is an image; attach it with @${target.rel} or --image instead of reading it as text.`,
+        2,
+        true
+      );
+    }
+    const original = await readFileBytes(target.target, target.rel);
+    const lines = original.body.split("\n");
+    const totalLines = lines.length;
+    let startLine = start === undefined ? 1 : Math.max(1, Math.min(totalLines, start));
+    let endLine = end === undefined ? totalLines : Math.max(1, Math.min(totalLines, end));
+    if (startLine > endLine) {
+      throw new AimodeError(`Invalid line range: ${startLine}-${endLine}`, 2, true);
+    }
+    let content =
+      start === undefined && end === undefined
+        ? original.body
+        : lines.slice(startLine - 1, endLine).join("\n");
+    let full = startLine === 1 && endLine === totalLines;
+    let truncated = false;
+    const limit = fileCharLimit(this.options);
+    if (content.length > limit) {
+      content = clip(content, limit);
+      full = false;
+      truncated = true;
+    }
+    if (remember) {
+      this.readRecords.set(target.key, {
+        hash: original.hash,
+        full,
+        totalLines,
+        rel: target.rel
+      });
+    }
+    return {
+      rel: target.rel,
+      content,
+      full,
+      truncated,
+      totalLines,
+      startLine,
+      endLine,
+      hash: original.hash
+    };
+  }
+
+  async stageWrite(rel, content) {
+    this.requirePermission("write", rel);
+    const target = await targetFor(
+      this.root,
+      rel,
+      false,
+      this.allowOutsideWrites
+    );
+    const staged = this.staged;
+    const existing = target.exists ? await readFileBytes(target.target, target.rel) : null;
+    const alreadyStaged = staged?.get(target.key);
+
+    const limit = fileCharLimit(this.options);
+    if (Number.isFinite(limit) && existing && existing.body.length > limit) {
+      throw new AimodeError(
+        `File is ${existing.body.length} characters; the complete-write limit is ${limit}. Use edit for a targeted patch, or raise --max-file-chars.`,
+        2,
+        true
+      );
+    }
+    if (!existing && alreadyStaged && !alreadyStaged.isNew) {
+      throw new AimodeError(
+        `The file disappeared after it was staged: ${target.rel}. Read it again and re-stage it.`,
+        2,
+        true
+      );
+    }
+    if (existing && !alreadyStaged) {
+      const record = this.readRecords.get(target.key);
+      if (!record || !record.full) {
+        throw new AimodeError(
+          `Read the complete current file before writing it: ${target.rel}`,
+          2,
+          true
+        );
+      }
+      if (record.hash !== existing.hash) {
+        throw new AimodeError(
+          `The file changed since the agent read it: ${target.rel}. Read it again.`,
+          2,
+          true
+        );
+      }
+    }
+    if (existing && alreadyStaged) {
+      const diskHash = hashBytes(existing.bytes);
+      const stagedOriginalHash = hashBytes(alreadyStaged.originalBytes);
+      if (diskHash !== stagedOriginalHash) {
+        throw new AimodeError(
+          `The file changed after it was staged: ${target.rel}. Read it again and re-stage it.`,
+          2,
+          true
+        );
+      }
+    }
+
+    const normalized = normalizeProposed(content, existing);
+    if (normalized.includes("\0")) {
+      throw new AimodeError(`Refusing NUL bytes in ${target.rel}.`);
+    }
+    if (PRIVATE_KEY_RE.test(normalized)) {
+      throw new AimodeError(`Refusing to write a private key into ${target.rel}.`);
+    }
+    if (Number.isFinite(limit) && normalized.length > limit) {
+      throw new AimodeError(
+        `Proposed file is ${normalized.length} characters; the complete-write limit is ${limit}. Use edit for a targeted patch, or raise --max-file-chars.`,
+        2,
+        true
+      );
+    }
+
+    const bom = existing?.bom || false;
+    const newBytes = Buffer.from(`${bom ? "\uFEFF" : ""}${normalized}`, "utf8");
+    const originalBytes = existing?.bytes || Buffer.alloc(0);
+    if (newBytes.equals(originalBytes)) {
+      staged?.delete(target.key);
+      return { rel: target.rel, changed: false, additions: 0, deletions: 0 };
+    }
+
+    const change = {
+      rel: target.rel,
+      target: target.target,
+      key: target.key,
+      isNew: !existing,
+      mode: existing?.mode,
+      originalBytes,
+      originalText: existing?.content || "",
+      newBytes,
+      newText: `${bom ? "\uFEFF" : ""}${normalized}`,
+      bom,
+      eol: existing?.eol || "\n"
+    };
+    staged?.set(target.key, change);
+    return { rel: change.rel, changed: true, additions: 0, deletions: 0 };
+  }
+
+  // Apply one exact search/replace to a file without sending the complete file
+  // back through the prompt. This is what makes large files and "change only
+  // this function" requests practical.
+  async stageEdit(rel, oldText, newText, replaceAll = false) {
+    this.requirePermission("edit", rel);
+    const target = await targetFor(
+      this.root,
+      rel,
+      false,
+      this.allowOutsideWrites
+    );
+    const staged = this.staged;
+    const alreadyStaged = staged?.get(target.key);
+    const existing = target.exists
+      ? await readFileBytes(target.target, target.rel)
+      : null;
+
+    if (!existing && !alreadyStaged) {
+      throw new AimodeError(
+        `edit requires an existing file; use write to create ${target.rel}.`,
+        2,
+        true
+      );
+    }
+    if (!existing && alreadyStaged && !alreadyStaged.isNew) {
+      throw new AimodeError(
+        `The file disappeared after it was staged: ${target.rel}. Read it again and re-stage it.`,
+        2,
+        true
+      );
+    }
+    if (existing && !alreadyStaged) {
+      const record = this.readRecords.get(target.key);
+      if (!record) {
+        throw new AimodeError(
+          `Read the current file (or the relevant lines) before editing it: ${target.rel}`,
+          2,
+          true
+        );
+      }
+      if (record.hash !== existing.hash) {
+        throw new AimodeError(
+          `The file changed since the agent read it: ${target.rel}. Read it again.`,
+          2,
+          true
+        );
+      }
+    }
+    if (existing && alreadyStaged) {
+      const diskHash = hashBytes(existing.bytes);
+      const stagedOriginalHash = hashBytes(alreadyStaged.originalBytes);
+      if (diskHash !== stagedOriginalHash) {
+        throw new AimodeError(
+          `The file changed after it was staged: ${target.rel}. Read it again and re-stage it.`,
+          2,
+          true
+        );
+      }
+    }
+
+    const baseText = String(alreadyStaged?.newText ?? existing?.content ?? "");
+    const baseBom =
+      alreadyStaged?.bom ?? Boolean(existing?.bom) ?? false;
+    const baseEol =
+      alreadyStaged?.eol ||
+      existing?.eol ||
+      (baseText.includes("\r\n") ? "\r\n" : "\n");
+    const originalBytes = alreadyStaged?.originalBytes ?? existing?.bytes ?? Buffer.alloc(0);
+    const originalText = alreadyStaged?.originalText ?? existing?.content ?? "";
+    const mode = existing?.mode ?? alreadyStaged?.mode;
+    const isNew = alreadyStaged ? alreadyStaged.isNew : false;
+
+    let baseBody = baseText;
+    if (baseBody.charCodeAt(0) === 0xfeff) baseBody = baseBody.slice(1);
+    const originalNormalized = baseBody.replace(/\r\n?/g, "\n");
+
+    let needle = String(oldText ?? "");
+    let replacement = String(newText ?? "");
+    if (needle.charCodeAt(0) === 0xfeff) needle = needle.slice(1);
+    if (replacement.charCodeAt(0) === 0xfeff) replacement = replacement.slice(1);
+    needle = needle.replace(/\r\n?/g, "\n");
+    replacement = replacement.replace(/\r\n?/g, "\n");
+    if (!needle) {
+      throw new AimodeError("edit.old must not be empty.", 2, true);
+    }
+
+    const positions = [];
+    let from = 0;
+    while (positions.length < 50) {
+      const index = originalNormalized.indexOf(needle, from);
+      if (index < 0) break;
+      positions.push(index);
+      from = index + needle.length;
+    }
+
+    let relaxed = null;
+    let relaxedSpans = [];
+    if (positions.length) {
+      if (positions.length > 1 && !replaceAll) {
+        const lines = positions
+          .slice(0, 6)
+          .map((index) => originalNormalized.slice(0, index).split("\n").length)
+          .join(", ");
+        throw new AimodeError(
+          `edit.old appears ${positions.length} times in ${target.rel} (lines ${lines}). ` +
+            "Include more surrounding context, or set replaceAll:true if every occurrence should change.",
+          2,
+          true
+        );
+      }
+    } else {
+      relaxed = findRelaxedEditMatch(originalNormalized, needle);
+      if (!relaxed) {
+        throw new AimodeError(
+          diagnoseEditMiss(target.rel, originalNormalized, needle),
+          2,
+          true
+        );
+      }
+      relaxedSpans = relaxed.spans;
+      if (relaxedSpans.length > 1 && !replaceAll) {
+        const lines = relaxedSpans.slice(0, 6).map((span) => span.line).join(", ");
+        throw new AimodeError(
+          `edit.old was not found exactly, but it matches ${relaxedSpans.length} places in ${target.rel} (lines ${lines}). ` +
+            "Include more surrounding context, or set replaceAll:true if every occurrence should change.",
+          2,
+          true
+        );
+      }
+    }
+
+    let appliedCount = positions.length;
+    let nextNormalized;
+    if (positions.length) {
+      nextNormalized = replaceAll
+        ? originalNormalized.split(needle).join(replacement)
+        : originalNormalized.slice(0, positions[0]) +
+          replacement +
+          originalNormalized.slice(positions[0] + needle.length);
+    } else {
+      const selected = replaceAll ? nonOverlappingSpans(relaxedSpans) : [relaxedSpans[0]];
+      appliedCount = selected.length;
+      const originalLines = originalNormalized.split("\n");
+      const needleLines = needle.split("\n");
+      nextNormalized = originalNormalized;
+      for (const span of [...selected].sort((a, b) => b.start - a.start)) {
+        let insert = replacement;
+        if (relaxed.mode === "indent") {
+          insert = reindentForFile(
+            originalLines.slice(span.line - 1, span.line - 1 + needleLines.length),
+            needleLines,
+            replacement
+          );
+        }
+        nextNormalized =
+          nextNormalized.slice(0, span.start) +
+          insert +
+          nextNormalized.slice(span.start + span.length);
+      }
+    }
+    if (nextNormalized === originalNormalized) {
+      return {
+        rel: target.rel,
+        changed: false,
+        additions: 0,
+        deletions: 0,
+        occurrences: appliedCount,
+        relaxed: Boolean(relaxed)
+      };
+    }
+    if (nextNormalized.includes("\0")) {
+      throw new AimodeError(`Refusing NUL bytes in ${target.rel}.`);
+    }
+    if (PRIVATE_KEY_RE.test(nextNormalized)) {
+      throw new AimodeError(`Refusing to write a private key into ${target.rel}.`);
+    }
+
+    const nextBody = nextNormalized.replace(/\n/g, baseEol);
+    const nextText = `${baseBom ? "\uFEFF" : ""}${nextBody}`;
+    const newBytes = Buffer.from(nextText, "utf8");
+    if (newBytes.equals(originalBytes)) {
+      staged?.delete(target.key);
+      return {
+        rel: target.rel,
+        changed: false,
+        additions: 0,
+        deletions: 0,
+        occurrences: appliedCount,
+        relaxed: Boolean(relaxed)
+      };
+    }
+
+    const change = {
+      rel: target.rel,
+      target: target.target,
+      key: target.key,
+      isNew,
+      mode,
+      originalBytes,
+      originalText,
+      newBytes,
+      newText: nextText,
+      bom: baseBom,
+      eol: baseEol
+    };
+    staged?.set(target.key, change);
+    return {
+      rel: change.rel,
+      changed: true,
+      additions: 0,
+      deletions: 0,
+      occurrences: replaceAll ? appliedCount : 1,
+      relaxed: Boolean(relaxed)
+    };
+  }
+
+  async preview(staged) {
+    const changes = [];
+    for (const change of staged.values()) {
+      const diff = await makeDiff(change, this.workDir);
+      const stat = diffStat(diff);
+      changes.push({
+        path: change.rel,
+        diff,
+        newFile: change.isNew,
+        additions: stat.additions,
+        deletions: stat.deletions
+      });
+    }
+    return changes;
+  }
+
+  printPreview(summary, changes) {
+    if (this.options.json) return;
+    if (summary) printAssistantSummary(summary);
+    if (!changes.length) {
+      if (!summary) uiNote("no file changes");
+      return;
+    }
+    console.log();
+    printChanges(changes);
+  }
+
+  async apply(staged) {
+    const backups = await applyChanges(staged, this.workDir);
+    this.lastApply = { changes: backups };
+    for (const change of backups) {
+      this.readRecords.set(keyFor(change.target), {
+        hash: hashBytes(change.newBytes),
+        full: true,
+        rel: change.rel
+      });
+    }
+    return backups;
+  }
+}
+
+function resultPayload({
+  session,
+  request,
+  summary,
+  steps,
+  changes,
+  applied,
+  backups,
+  dryRun,
+  incomplete = false,
+  notices = []
+}) {
+  return {
+    ok: true,
+    root: session.root,
+    request,
+    summary,
+    steps,
+    notices,
+    changes: changes.map((change) => ({
+      path: change.path,
+      newFile: change.newFile,
+      additions: change.additions,
+      deletions: change.deletions,
+      diff: change.diff
+    })),
+    applied,
+    dryRun,
+    incomplete,
+    backups: backups.filter(Boolean),
+    undoAvailable: Boolean(session.lastApply),
+    fsActions: session.fsActions ? [...session.fsActions] : [],
+    contextChars: session.lastPromptChars || 0,
+    sessionId: session.id || null
+  };
+}
+
+function normalizeLocalText(request) {
+  return String(request || "")
+    .trim()
+    .replace(/[?!]+$/, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function parseDirectoryChange(request) {
+  const raw = String(request || "").trim();
+  const patterns = [
+    /^(?:cd|chdir)\s+(.+)$/i,
+    /^(?:please\s+)?(?:change|switch|set|move)\s+(?:the\s+)?(?:current\s+)?(?:working\s+)?(?:directory|folder|workspace|project)\s+to\s+(.+)$/i,
+    /^(?:please\s+)?(?:go|navigate|open)\s+to\s+(?:the\s+)?(?:directory|folder|workspace|project)\s+(.+)$/i,
+    /^(?:please\s+)?(?:open|enter)\s+(?:the\s+)?(?:directory|folder|workspace|project)\s+(.+)$/i
+  ];
+  for (const pattern of patterns) {
+    const match = raw.match(pattern);
+    if (!match) continue;
+    let rawTarget = match[1].trim();
+    const quotedTarget = rawTarget.match(/["'](.+?)["']/);
+    if (quotedTarget) {
+      rawTarget = quotedTarget[0];
+    } else {
+      const stripped = rawTarget.replace(
+        /^(?:(?:this|that|the|my|our|path|folder|directory)\s+)+/i,
+        ""
+      );
+      if (/^(?:[A-Za-z]:[\\/]|[\\/]|~|\.{1,2}(?:[\\/]|$))/.test(stripped)) {
+        rawTarget = stripped;
+      }
+    }
+    const quoted = /^["']/.test(rawTarget);
+    let dir = stripPathQuotes(rawTarget).trim();
+    if (!quoted) dir = dir.replace(/[?!]+$/, "").trim();
+    if (!dir) continue;
+    const pathLike =
+      quoted ||
+      !/\s/.test(dir) ||
+      /^(?:[A-Za-z]:[\\/]|[\\/]|~|\.{1,2}(?:[\\/]|$))/.test(dir);
+    if (pathLike) return dir;
+  }
+  return null;
+}
+
+async function setWorkspace(session, dir) {
+  let requested = stripPathQuotes(dir).trim();
+  if (requested === "~" || requested.startsWith("~/") || requested.startsWith("~\\")) {
+    requested = join(homedir(), requested.slice(1));
+  }
+  const next = await getRoot(resolve(session.root, requested));
+  if (keyFor(next) === keyFor(session.root)) {
+    return { root: next, same: true, hadUndo: false, hadPreview: false };
+  }
+  const nextConfig = await loadConfig(next);
+  const hadUndo = Boolean(session.lastApply?.changes.length);
+  const hadPreview = Boolean(session.lastPreview?.length);
+  session.root = next;
+  session.attached.clear();
+  session.images.clear();
+  session.readRecords.clear();
+  session.completed = [];
+  session.lastPreview = null;
+  session.staged.clear();
+  session.fsActions = [];
+  session.config = nextConfig;
+  const nextMode = normalizePermissionMode(nextConfig.mode);
+  if (nextMode && !session.options.modeExplicit) {
+    const ranks = { plan: 0, ask: 1, "accept-edits": 2, full: 3 };
+    if ((ranks[nextMode] ?? 1) < (ranks[session.permissionMode] ?? 1)) {
+      session.permissionMode = nextMode;
+    }
+  }
+  session.denyPatterns = (nextConfig.denyPaths || [])
+    .map((pattern) => globToRegExp(pattern))
+    .filter(Boolean);
+  session.shellAllowPatterns = (nextConfig.shellAllow || []).map((pattern) =>
+    globToRegExp(pattern)
+  );
+  session.shellDenyPatterns = (nextConfig.shellDeny || []).map((pattern) =>
+    globToRegExp(pattern)
+  );
+  await session.rebindSession();
+  return { root: next, same: false, hadUndo, hadPreview };
+}
+
+function localIpSummary() {
+  const addresses = [];
+  for (const [name, entries] of Object.entries(networkInterfaces())) {
+    for (const entry of entries || []) {
+      if (entry.internal) continue;
+      addresses.push(`${name} (${entry.family}): ${entry.address}`);
+    }
+  }
+  return addresses.length ? addresses.join("\n") : "(no non-internal addresses)";
+}
+
+const LOCAL_ACTION_WORDS =
+  /\b(?:add|apply|build|change|clean|copy|create|delete|deploy|edit|fix|generate|glob|grep|implement|install|list|make|mkdir|move|open|patch|read|refactor|remove|rename|replace|rm|run|save|search|stat|trash|update|write)\b/;
+
+function isLocalDirectoryQuestion(text) {
+  const politeness =
+    "(?:(?:hey|hi|hello)[, ]+)?(?:please\\s+)?" +
+    "(?:(?:can|could|would|will)\\s+you\\s+(?:please\\s+)?" +
+    "(?:tell\\s+me\\s+|show\\s+me\\s+)?)?";
+  const core = [
+    "(?:what(?:'s|s| is)?\\s+)?(?:my|the|our)?\\s*" +
+      "(?:current|working)(?:\\s+(?:working|current))?\\s+" +
+      "(?:directory|folder|dir)(?:\\s+(?:now|here|please))?(?:\\s+is)?",
+    "(?:what\\s+is\\s+)?(?:my\\s+)?(?:pwd|cwd)",
+    "where\\s+am\\s+i(?:\\s+now)?",
+    "pwd|cwd",
+    "(?:what|which)\\s+(?:directory|folder|dir)\\s+am\\s+i\\s+in",
+    "what\\s+(?:project|workspace)\\s+(?:is\\s+this|am\\s+i\\s+in)",
+    "(?:what(?:'s|s| is)?\\s+)?(?:my|the|our)\\s+" +
+      "(?:project|workspace)\\s+(?:root|directory|folder|path)",
+    "(?:show|print|tell\\s+me)\\s+(?:me\\s+)?(?:the\\s+)?(?:my\\s+)?" +
+      "(?:current|working)(?:\\s+(?:working|current))?\\s+" +
+      "(?:directory|folder|dir)"
+  ].join("|");
+  return new RegExp(`^${politeness}(?:${core})$`).test(text);
+}
+
+function localAnswer(request, session) {
+  const text = normalizeLocalText(request);
+  if (!text) return null;
+  if (
+    /^(?:hi|hello|hey|yo|sup|howdy)(?:\s+there)?[.!]*$|^good\s+(?:morning|afternoon|evening)[.!]*$/.test(
+      text
+    )
+  ) {
+    return [
+      `Hi. Current workspace: ${session.root}`,
+      "Tell me what you want changed, or ask about the files; I can inspect them first."
+    ].join("\n");
+  }
+  const startsQuestion =
+    /^(?:please\s+)?(?:what(?:'s| is)?|where|which|show|print|tell me|can you|could you|do you know|how)\b/.test(
+      text
+    );
+  const mentionsFile = /\b[\w./\\-]+\.[a-z0-9]{1,8}\b/.test(
+    text.replace(/\bnode\.js\b/g, "node")
+  );
+
+  // A local shortcut must not swallow an actionable request just because it
+  // mentions a local fact ("create a folder in the current directory").
+  if (LOCAL_ACTION_WORDS.test(text)) return null;
+
+  if (startsQuestion && !mentionsFile && /\b(?:home|user) (?:directory|folder)\b/.test(text)) {
+    return `Home directory: ${homedir()}`;
+  }
+  if (startsQuestion && !mentionsFile && /\b(?:what|which) (?:os|operating system|platform)\b/.test(text)) {
+    return `Platform: ${osPlatform()} ${osRelease()}`;
+  }
+  if (
+    !mentionsFile &&
+    (startsQuestion || /^(?:node|node\.js) version$/.test(text)) &&
+    /\bnode(?:\.js)? version\b/.test(text)
+  ) {
+    return `Node: ${process.version}`;
+  }
+  if (startsQuestion && !mentionsFile && /\bwhat (?:is|'s) my (?:username|user name)\b/.test(text)) {
+    return `User: ${process.env.USERNAME || process.env.USER || "(unknown)"}`;
+  }
+  if (startsQuestion && !mentionsFile && /\bhostname\b/.test(text)) {
+    return `Hostname: ${hostname()}`;
+  }
+  if (startsQuestion && !mentionsFile && /\bhow much (?:ram|memory)\b/.test(text)) {
+    return `Memory: ${formatGiB(totalmem())} total, ${formatGiB(freemem())} free`;
+  }
+  if (startsQuestion && !mentionsFile && /\b(?:what|which) (?:cpu|processor)\b/.test(text)) {
+    const processors = cpus();
+    const model = processors[0]?.model?.trim() || "(unknown)";
+    return `CPU: ${model} (${processors.length} logical core${processors.length === 1 ? "" : "s"})`;
+  }
+  if (
+    (startsQuestion || /^(?:are|do) you\b/.test(text)) &&
+    !mentionsFile &&
+    /\b(?:model|llm)\b/.test(text) &&
+    /\b(?:your|you|aimode|this (?:cli|tool|agent|app))\b/.test(text)
+  ) {
+    return [
+      `aimode ${VERSION} does not run a local model: it sends each step to Google AI Mode in the dedicated Chrome profile.`,
+      "Standard AI Mode is the default; add --pro for AI Mode Pro. The agent instructions and the JSON action format are enforced by the CLI."
+    ].join("\n");
+  }
+  if (
+    startsQuestion &&
+    !mentionsFile &&
+    /\b(?:what|which) (?:is my |is the )?(?:local )?ip(?: address)?\b/.test(text)
+  ) {
+    return `Local IP addresses:\n${localIpSummary()}`;
+  }
+
+  if (
+    startsQuestion &&
+    !mentionsFile &&
+    /\b(?:what|which)(?:'s| is)? (?:the )?(?:current )?time(?: is it)?(?: now| right now)?$/.test(text)
+  ) {
+    return `Local time: ${new Date().toLocaleString()}`;
+  }
+  if (
+    startsQuestion &&
+    !mentionsFile &&
+    /\b(?:what|which)(?:'s| is)? (?:today'?s? |the current |the |current )?date(?: is it| today)?$/.test(
+      text
+    )
+  ) {
+    return `Local date: ${new Date().toLocaleDateString()}`;
+  }
+
+  // Only a request that is entirely a directory question is answered here.
+  // "What files are in the current directory?" or "create a folder in the
+  // current directory" must go to the agent.
+  if (!isLocalDirectoryQuestion(text)) return null;
+  if (mentionsFile) return null;
+
+  return [
+    `Current directory: ${session.root}`,
+    'To change it: /root "C:\\path\\to\\project" or restart with aimode --root "C:\\path\\to\\project".',
+    'In natural language: cd "C:\\path\\to\\project".'
+  ].join("\n");
+}
+
+async function handleLocalRequest(session, request) {
+  const dir = parseDirectoryChange(request);
+  if (dir) {
+    try {
+      const result = await setWorkspace(session, dir);
+      const lines = [`Current directory: ${result.root}`];
+      if (result.same) lines.push("Already in that directory.");
+      if (result.hadUndo) {
+        lines.push("note: /undo still restores the previous workspace's last change set.");
+      }
+      if (result.hadPreview) lines.push("The previous diff preview was discarded.");
+      return lines.join("\n");
+    } catch (error) {
+      return `Could not change directory: ${error.message}`;
+    }
+  }
+  return localAnswer(request, session);
+}
+
+// Infer whether the request explicitly asks for a filesystem mutation that has
+// no staged-file equivalent. The done gate uses this so "I've created it" can
+// never be accepted without a verified mkdir/move/trash (or a stat that proves
+// the path exists).
+function detectFsExpectation(request) {
+  const text = String(request || "");
+  const folder =
+    /\b(?:create|make|set up|setup|new)\b[^.\n]{0,100}\b(?:folder|directory|dir)\b/i.test(
+      text
+    );
+  // Require the mutation verb to take a path-like object. Matching the verb
+  // anywhere in the sentence treats "remove the unused import from app.js" or
+  // "rename function foo in utils.js" as a request to delete or move a file,
+  // then blocks a correct edit at done.
+  const mutation = text.match(
+    /\b(delete|remove|trash|move|rename)\b\s+(?:the\s+|a\s+|an\s+|my\s+|our\s+)?(?:"([^"]+)"|'([^']+)'|`([^`]+)`|([^\s,;:]+))/i
+  );
+  const target = mutation && (mutation[2] || mutation[3] || mutation[4] || mutation[5]);
+  const after = mutation ? text.slice(mutation.index, mutation.index + 120) : "";
+  const pathLike = Boolean(
+    target &&
+      (mutation[2] ||
+        mutation[3] ||
+        mutation[4] ||
+        /[\\/]/.test(target) ||
+        /\.[a-z0-9]{1,8}$/i.test(target) ||
+        /^(?:~|\.{1,2})(?:[\\/]|$)/.test(target) ||
+        /\b(?:folder|directory|dir)\b/i.test(after))
+  );
+  const move = Boolean(
+    mutation && pathLike && /^(?:move|rename)$/i.test(mutation[1])
+  );
+  const trash = Boolean(
+    mutation && pathLike && /^(?:delete|remove|trash)$/i.test(mutation[1])
+  );
+  const pathTokens = [
+    ...text.matchAll(
+      /"([^"]+)"|'([^']+)'|`([^`]+)`|([A-Za-z]:[\\/][^\s,;]+|(?:\.{1,2}[\\/])?[\w.-]+(?:[\\/][\w.-]+)+|[\w.-]+\.[a-z0-9]{1,8})/gi
+    )
+  ]
+    .map((match) => match[1] || match[2] || match[3] || match[4])
+    .filter(Boolean);
+  return {
+    folder,
+    move,
+    trash,
+    moveTo: move && pathTokens.length >= 2 ? pathTokens[pathTokens.length - 1] : "",
+    trashPath: trash && pathTokens.length ? pathTokens[0] : "",
+    blocked: 0,
+    satisfied: false
+  };
+}
+
+function fsExpectationPending(expectation) {
+  return Boolean(
+    (expectation.folder || expectation.move || expectation.trash) &&
+      !expectation.satisfied
+  );
+}
+
+async function runAgent(session, request, options) {
+  const local = await handleLocalRequest(session, request);
+  if (local) {
+    if (!options.json) printAssistantSummary(local);
+    return resultPayload({
+      session,
+      request,
+      summary: local,
+      steps: 0,
+      changes: [],
+      applied: false,
+      backups: [],
+      dryRun: Boolean(options.dryRun)
+    });
+  }
+
+  await session.mentionAttachments(request);
+  session.staged = new Map();
+  const staged = session.staged;
+  const actionHistory = [];
+  const projectIgnore = await gitignoreFor(session.root);
+  const projectInstructions = await loadProjectInstructions(session.root);
+  let tree = await buildTree(session.root, ".", {
+    maxDepth: 5,
+    maxEntries: 250,
+    ignore: projectIgnore
+  });
+  const git = await gitSummary(session.root);
+  const attachments = await session.attachmentText();
+  const attachedNames = [...session.attached, ...session.images].join(", ");
+  let latest = "";
+  let summary = "";
+  let steps = 0;
+  let parseErrors = 0;
+  let lastParseError = "";
+  let directRetries = 0;
+  let noAnswerRetries = 0;
+  let actionErrors = 0;
+  let validationFailures = 0;
+  let reviewRounds = 0;
+  let finished = false;
+  let attachmentsProvided = true;
+  let stopReason = "";
+  let duplicateReads = 0;
+  const shellRepeatCounts = new Map();
+  let lastAskQuestion = "";
+  let askRepeats = 0;
+  // Per-file revision history. A materially different rewrite is progress and
+  // is always allowed; only exact repeats and near-identical tweaks stop.
+  const writeProgress = new Map();
+  let lastListPath = "";
+  let listRepeats = 0;
+  const userAnswers = [];
+  const readCache = new Map();
+  let readSeq = 0;
+  const notices = [];
+  let plan = [];
+  const appliedChanges = [];
+  const appliedBackupFiles = [];
+  let appliedThisRun = false;
+  let packageChanged = false;
+  let project = await projectWorkflowInfo(session.root, staged);
+  const verification = {
+    installOk: false,
+    verifyOk: false,
+    lastFailure: "",
+    lastCommand: ""
+  };
+  let verificationGateRounds = 0;
+  const fsExpectation = detectFsExpectation(request);
+
+  function noteProgress({ keepShellRepeats = false } = {}) {
+    duplicateReads = 0;
+    if (!keepShellRepeats) shellRepeatCounts.clear();
+  }
+
+  async function confirmFsMutation(label, detail) {
+    if (session.permissionMode === "full") return true;
+    if (options.dryRun) {
+      throw new AimodeError(
+        `A ${label} action is disabled during --dry-run because it changes the filesystem.`,
+        2,
+        true
+      );
+    }
+    if (options.yes) return true;
+    if (!session.io?.isTTY || options.json) {
+      throw new AimodeError(
+        `The agent wants to ${label} (${detail}), but this run cannot ask for approval. ` +
+          "Re-run with --yes to allow it.",
+        2
+      );
+    }
+    console.log();
+    console.log(`  ${dim(glyph.top + glyph.rule)} ${yellow(label + " request")}`);
+    console.log(`  ${dim(glyph.bar)} ${detail}`);
+    console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
+    const answer = await session.io.ask(
+      `${accent(glyph.arrow + " ")}Allow this ${label}? [y/N] `
+    );
+    if (answer === null) throw new AimodeError("Request cancelled.");
+    if (!/^(?:y|yes)$/i.test(String(answer).trim())) {
+      throw new AimodeError(
+        `The user declined the ${label}. Do not retry it; choose a different approach or call done.`,
+        2,
+        true
+      );
+    }
+    return true;
+  }
+
+  async function applyCheckpoint() {
+    session.requirePermission("apply");
+    if (options.dryRun) {
+      throw new AimodeError(
+        "apply is disabled during --dry-run because it writes files. Use done to preview the final diff.",
+        2,
+        true
+      );
+    }
+    if (!staged.size) {
+      return { approved: false, empty: true, preview: [] };
+    }
+    try {
+      await validateStaged(staged, session.workDir, options.noCheck, session.root);
+    } catch (error) {
+      validationFailures += 1;
+      const detail = String(error?.message || error);
+      notices.push(detail);
+      actionHistory.push(`validation error before apply: ${clip(detail.split("\n")[0], 300)}`);
+      if (validationFailures >= 3) {
+        throw new AimodeError(
+          `Staged files still fail validation after ${validationFailures} attempts: ${detail}`,
+          2
+        );
+      }
+      return { approved: false, invalid: true, detail };
+    }
+
+    const preview = await session.preview(staged);
+    session.lastPreview = preview;
+    if (!options.json) {
+      console.log();
+      uiAction(glyph.apply, "apply", dim("preview"), green);
+      printChanges(preview);
+      console.log();
+    }
+
+    let approved =
+      options.yes === true ||
+      session.permissionMode === "accept-edits" ||
+      session.permissionMode === "full";
+    if (!approved) {
+      if (!session.io?.isTTY || options.json) {
+        throw new AimodeError(
+          "The agent wants to apply the staged files so it can verify them, but this run cannot ask for approval. " +
+            "Re-run with --yes or in a terminal.",
+          2,
+          true
+        );
+      }
+      const answer = await session.io.ask(
+        `  ${accent(glyph.arrow + " ")}Apply these ${preview.length} file change${preview.length === 1 ? "" : "s"} now? [y/N] `
+      );
+      if (answer === null) throw new AimodeError("Request cancelled.");
+      approved = /^(?:y|yes)$/i.test(String(answer).trim());
+    }
+    if (!approved) return { approved: false, declined: true, preview };
+
+    const previousApply = session.lastApply;
+    const backups = await session.apply(staged);
+    if (appliedThisRun) {
+      session.lastApply = mergeApplyRecords(previousApply, backups);
+    } else {
+      session.lastApply = { changes: backups };
+      appliedThisRun = true;
+    }
+    appliedBackupFiles.push(...backups.map((item) => item.backup).filter(Boolean));
+    appliedChanges.push(...preview);
+    staged.clear();
+    session.staged = staged;
+    readCache.clear();
+    validationFailures = 0;
+    verificationGateRounds = 0;
+    noteProgress();
+    tree = await buildTree(session.root, ".", {
+          maxDepth: 5,
+          maxEntries: 250,
+          ignore: projectIgnore
+        });
+    project = await projectWorkflowInfo(session.root, staged);
+    verification.verifyOk = false;
+    verification.lastFailure = "";
+    if (packageChanged) verification.installOk = false;
+    return { approved: true, preview, backups };
+  }
+
+  async function refreshProjectAfterStage(rel) {
+    verification.verifyOk = false;
+    verification.lastFailure = "";
+    verificationGateRounds = 0;
+    const packageTouched = isPackageManifest(rel) || Boolean(stagedEntry(staged, "package.json"));
+    if (packageTouched) {
+      if (isPackageManifest(rel)) {
+        packageChanged = true;
+        verification.installOk = false;
+      }
+      project = await projectWorkflowInfo(session.root, staged);
+    }
+    if (!isPackageManifest(rel)) return "";
+    const hint = project.verify
+      ? `After apply, run the install command if dependencies are missing and then ${project.verify}.`
+      : "After apply, install dependencies and run an appropriate build/test command.";
+    return `\nDependency manifest changed. ${hint}`;
+  }
+
+  const nonce = `AIMODE-${randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`;
+  const stepLimit = Number(options.maxSteps) || 0;
+  const promptCap = Number(options.maxPromptChars) || 16000;
+  // Keep staged-file context readable in one prompt. The base prompt is
+  // roughly 4-5k characters, so 10.4k of context still fits the 16k default.
+  const readContextBudget = Math.min(10400, Math.max(1500, Math.floor(promptCap * 0.65)));
+
+  while (stepLimit === 0 || steps < stepLimit) {
+    steps += 1;
+    const imageFiles = [...session.images].map((image) =>
+      isAbsolute(image) || /^[A-Za-z]:[\\/]/.test(image)
+        ? image
+        : resolve(session.root, image)
+    );
+    const readContext = buildReadContext(
+      readCache,
+      imageFiles.length ? Math.min(readContextBudget, 2200) : readContextBudget
+    );
+    const prompt = imageFiles.length
+      ? buildImagePrompt({
+          request,
+          root: session.root,
+          allowOutsideReads: session.allowOutsideReads,
+          allowOutsideWrites: session.allowOutsideWrites,
+          tree,
+          attachments,
+          attachedNames,
+          readContext,
+          userAnswers,
+          completed: session.completed,
+          actionHistory,
+          latest,
+          step: steps,
+          maxSteps: stepLimit,
+          staged,
+          plan,
+          applied: appliedChanges.map((change) => change.path),
+          projectHint: projectWorkflowText(project),
+          projectInstructions,
+          nonce,
+          maxPromptChars: promptCap,
+          allowShell: session.allowShell,
+          permissionMode: session.permissionMode
+        })
+      : buildPrompt({
+          request,
+          root: session.root,
+          allowOutsideReads: session.allowOutsideReads,
+          allowOutsideWrites: session.allowOutsideWrites,
+          tree,
+          git,
+          attachments,
+          attachedNames,
+          attachmentsProvided,
+          readContext,
+          userAnswers,
+          completed: session.completed,
+          actionHistory,
+          latest,
+          step: steps,
+          maxSteps: stepLimit,
+          staged,
+          plan,
+          applied: appliedChanges.map((change) => change.path),
+          projectHint: projectWorkflowText(project),
+          projectInstructions,
+          nonce,
+          maxPromptChars: promptCap,
+          allowShell: session.allowShell,
+          permissionMode: session.permissionMode
+        });
+    attachmentsProvided = false;
+    session.lastPromptChars = prompt.length;
+
+    const thinking = {
+      label: "thinking",
+      detail: `step ${steps}${stepLimit ? `/${stepLimit}` : ""}`
+    };
+    if (!options.json) uiThinking(thinking.label, thinking.detail);
+    let answer;
+    try {
+      answer = await callDirectWithVerification(
+        session,
+        prompt,
+        options,
+        session.workDir,
+        imageFiles,
+        thinking,
+        () => {
+          notices.push(
+            "Google requested human verification; retrying the same step after the check."
+          );
+        }
+      );
+      directRetries = 0;
+    } catch (error) {
+      if (!options.json) uiClearThinking();
+      if (error.humanVerification && !canPauseForVerification(session, options)) {
+        throw error;
+      }
+      const retryableDirect =
+        /web results instead of an AI Mode answer|web-results list instead of an AI answer|No AI Mode answer heading|different question's answer|stale tokens|AI Mode returned an empty answer|Answer endpoint returned HTTP 400/i.test(
+          error.message
+        );
+      if (retryableDirect && directRetries < 1) {
+        directRetries += 1;
+        notices.push(`${error.message} (retrying once)`);
+        actionHistory.push(`direct retry after: ${clip(error.message, 200)}`);
+        latest =
+          `The previous AI Mode reply was unusable: ${error.message}\n` +
+          "Retrying once with fresh tokens; continue the same request.";
+        if (!options.json) {
+          uiWarning(`${error.message} Retrying once...`);
+        }
+        await sleep(Math.max(3000, Number(options.stepDelay) || 0));
+        continue;
+      }
+      notices.push(error.message);
+      summary = `Stopped at step ${steps} before the agent finished: ${error.message}`;
+      break;
+    }
+    if (!options.json) uiClearThinking();
+
+    const parsed = parseAction(answer, nonce);
+    if (!parsed.ok) {
+      const usageLimit = detectUsageLimitReply(answer);
+      if (usageLimit) {
+        actionHistory.push("stopped: Google AI Mode usage limit reached");
+        throw createUsageLimitError(usageLimit);
+      }
+      // Only treat the soft failure as a no-answer when the reply is not a
+      // usable action, so file content containing the same phrase is safe.
+      if (isNoAnswerReply(answer)) {
+        const message =
+          "Google AI Mode returned no answer for this step (\"no response available\"). " +
+          "This is usually temporary: retry, or refresh https://www.google.com in the dedicated Chrome window.";
+        if (noAnswerRetries < 1) {
+          noAnswerRetries += 1;
+          notices.push(`${message} Retrying once.`);
+          actionHistory.push("direct retry after: AI Mode returned no answer");
+          latest = `${message}\nRetrying the same step once with fresh tokens; keep the same request and context.`;
+          if (!options.json) uiWarning(`${message} Retrying once...`);
+          await sleep(Math.max(3000, Number(options.stepDelay) || 0));
+          continue;
+        }
+        throw new AimodeError(message, 2);
+      }
+      parseErrors += 1;
+      lastParseError = parsed.error;
+      actionHistory.push(`error: ${parsed.error}`);
+      latest = `Your previous reply was not a usable action: ${parsed.error}\nReturn exactly one JSON action object.`;
+      if (parseErrors >= 2) {
+        throw new AimodeError(
+          `AI Mode did not return a valid action: ${lastParseError}\nLast reply:\n${clip(answer, 1200)}`,
+          2
+        );
+      }
+      if (stepLimit === 0 || steps < stepLimit) await sleep(options.stepDelay);
+      continue;
+    }
+    parseErrors = 0;
+    noAnswerRetries = 0;
+    const action = parsed.action;
+
+    try {
+      if (action.action === "list") {
+        session.requirePermission("list", action.path);
+        const listPath = String(action.path || ".");
+        if (listPath === lastListPath) {
+          listRepeats += 1;
+        } else {
+          lastListPath = listPath;
+          listRepeats = 0;
+        }
+        const listing = await buildTree(session.root, action.path, {
+          maxDepth: 4,
+          maxEntries: 300,
+          allowOutside: session.allowOutsideReads,
+          ignore: projectIgnore
+        });
+        actionHistory.push(`list ${action.path}`);
+        latest = `Directory listing for ${action.path}:\n${clip(listing, 3500)}`;
+        if (!options.json) uiAction(glyph.arrow, "list", blue(action.path));
+        if (listRepeats >= 3) {
+          stopReason =
+            `Stopped because the agent listed ${listPath} ${listRepeats + 1} times in a row ` +
+            "without making progress.";
+          summary = stopReason;
+          actionHistory.push(stopReason);
+          if (!options.json) uiWarning(stopReason);
+          break;
+        }
+      } else if (action.action === "read") {
+        const read = await session.readForAgent(action.path, action.start, action.end);
+        const existing = readCache.get(read.rel);
+        const alreadyStaged = Boolean(existing?.staged);
+        const duplicate =
+          alreadyStaged ||
+          Boolean(
+            existing &&
+              existing.hash === read.hash &&
+              existing.full === read.full &&
+              existing.startLine === read.startLine &&
+              existing.endLine === read.endLine
+          );
+        if (alreadyStaged) {
+          duplicateReads += 1;
+          actionHistory.push(`re-read ${read.rel} (already staged)`);
+          latest =
+            `You already staged ${read.rel}; its staged content is in the read context above. ` +
+            "Do not read it from disk again. Stage a revised complete file, continue with another file, or call done.";
+        } else {
+          const entry = {
+            rel: read.rel,
+            content: read.content,
+            full: read.full,
+            startLine: read.startLine,
+            endLine: read.endLine,
+            totalLines: read.totalLines,
+            truncated: read.truncated,
+            hash: read.hash,
+            seq: ++readSeq
+          };
+          // A full read of a file larger than one prompt cannot actually reach
+          // the model. Let a requested line range replace that oversized entry
+          // so the range is what the next prompt shows.
+          const existingOversized =
+            existing?.full && existing.content.length > readContextBudget - 600;
+          if (!existing || read.full || !existing.full || existingOversized) {
+            readCache.set(read.rel, entry);
+          } else {
+            existing.seq = entry.seq;
+          }
+          duplicateReads = duplicate ? duplicateReads + 1 : 0;
+          actionHistory.push(
+            duplicate
+              ? `re-read ${read.rel} (content already provided)`
+              : `read ${read.rel}${read.full ? " (complete)" : ` (partial ${read.startLine}-${read.endLine} of ${read.totalLines})`}`
+          );
+          latest = duplicate
+            ? existing?.full
+              ? `You already read ${read.rel} completely. Its content is in the read context above. Do not read it again; make a targeted edit to the relevant text, stage a complete replacement, or call done if no change is needed.`
+              : `You already read lines ${read.startLine}-${read.endLine} of ${read.rel}. That range is in the read context above; read only the remaining lines if you still need them, then make a targeted edit or stage a complete replacement.`
+            : read.full
+              ? `Read ${read.rel} completely. Its content is now in the read context above. Do not read it again; make a targeted edit to the relevant text or stage a complete replacement next.`
+              : `Read lines ${read.startLine}-${read.endLine} of ${read.rel}. That range is in the read context above; read the remaining lines if you still need them, then make a targeted edit or stage a complete replacement.`;
+          if (read.full && read.content.length > readContextBudget - 600) {
+            latest +=
+              "\nThis file is larger than the prompt's read space, so only its beginning is shown above. " +
+              "For a localized change, use a targeted edit. Before rewriting the whole file, read the remaining line ranges.";
+          }
+          if (duplicateReads >= 2) {
+            latest +=
+              "\nYou have already been given this file. Reading it again cannot help. " +
+              "Do not emit another read for it: use the exact content above and emit edit or write now, " +
+              "or call done if no change is needed.";
+          }
+        }
+        if (!options.json) {
+          const meta = duplicate
+            ? "already in context"
+            : read.full
+              ? "complete"
+              : `lines ${read.startLine}-${read.endLine} of ${read.totalLines}`;
+          uiAction(glyph.read, "read", `${blue(read.rel)} ${dim(meta)}`);
+        }
+        if (duplicateReads >= 4) {
+          stopReason =
+            `Stopped because the agent repeated file reads ${duplicateReads} times ` +
+            "without making further progress (the last was " + read.rel + ").";
+          summary = stopReason;
+          actionHistory.push(stopReason);
+          if (!options.json) uiWarning(stopReason);
+          break;
+        }
+      } else if (action.action === "mkdir") {
+        const mkdirPermission = session.requirePermission("mkdir", action.path);
+        if (mkdirPermission === "ask") {
+          await confirmFsMutation("mkdir", `create ${action.path}`);
+        }
+        const result = await makeDirectory(session.root, action.path, {
+          allowOutside: session.allowOutsideWrites,
+          recursive: action.recursive !== false
+        });
+        session.fsActions.push({ action: "mkdir", ...result });
+        fsExpectation.satisfied = fsExpectation.satisfied || fsExpectation.folder;
+        actionErrors = 0;
+        noteProgress();
+        readCache.clear();
+        tree = await buildTree(session.root, ".", {
+          maxDepth: 5,
+          maxEntries: 250,
+          ignore: projectIgnore
+        });
+        actionHistory.push(
+          `mkdir ${result.path} -> ${result.created ? "created" : "already existed"} (verified ${result.verified.type})`
+        );
+        latest =
+          `mkdir ${result.path}: ${result.created ? "created" : "already existed"}.\n` +
+          `Verified on disk: ${JSON.stringify(result.verified)}\n` +
+          "The folder exists. Continue with the rest of the request, or call done.";
+        if (!options.json) {
+          uiAction(
+            glyph.folder,
+            "mkdir",
+            `${blue(result.path)} ${dim(result.created ? "created" : "already exists")}`
+          );
+        }
+      } else if (action.action === "stat") {
+        session.requirePermission("stat", action.path);
+        const result = await statPath(session.root, action.path, {
+          allowOutside: session.allowOutsideReads
+        });
+        session.fsActions.push({
+          action: "stat",
+          path: result.path,
+          exists: result.exists,
+          type: result.type,
+          size: result.size,
+          mtime: result.mtime
+        });
+        if (fsExpectation.folder && result.isDirectory) fsExpectation.satisfied = true;
+        const statKey = keyFor(result.target);
+        if (
+          fsExpectation.move &&
+          fsExpectation.moveTo &&
+          result.exists &&
+          keyFor(resolve(session.root, fsExpectation.moveTo)) === statKey
+        ) {
+          fsExpectation.satisfied = true;
+        }
+        if (
+          fsExpectation.trash &&
+          fsExpectation.trashPath &&
+          !result.exists &&
+          keyFor(resolve(session.root, fsExpectation.trashPath)) === statKey
+        ) {
+          fsExpectation.satisfied = true;
+        }
+        actionHistory.push(
+          `stat ${result.path} -> ${result.exists ? result.type : "missing"}`
+        );
+        latest = result.exists
+          ? `stat ${result.path}: exists, type=${result.type}, size=${result.size} bytes, modified=${result.mtime}.`
+          : `stat ${result.path}: does not exist.`;
+        if (!options.json) {
+          uiAction(
+            glyph.file,
+            "stat",
+            `${blue(result.path)} ${dim(result.exists ? result.type : "missing")}`
+          );
+        }
+      } else if (action.action === "glob") {
+        session.requirePermission("glob", action.path);
+        const result = await globPaths(session.root, action.pattern, action.path, {
+          allowOutside: session.allowOutsideReads,
+          limit: action.limit,
+          hidden: action.hidden,
+          deny: (rel) => session.pathAllowed(rel)
+        });
+        session.fsActions.push({ action: "glob", ...result });
+        actionHistory.push(`glob ${action.pattern} -> ${result.matches.length} match(es)`);
+        latest =
+          `glob ${action.pattern} in ${result.base}: ${result.matches.length} match(es)` +
+          `${result.truncated ? " (truncated)" : ""}.\n` +
+          `${result.matches.slice(0, 60).join("\n") || "(none)"}`;
+        if (!options.json) {
+          uiAction(
+            glyph.search,
+            "glob",
+            `${blue(action.pattern)} ${dim(`${result.matches.length} match${result.matches.length === 1 ? "" : "es"}`)}`
+          );
+        }
+      } else if (action.action === "grep") {
+        session.requirePermission("grep", action.path);
+        const result = await grepPaths(session.root, action.pattern, action.path, {
+          allowOutside: session.allowOutsideReads,
+          include: action.include,
+          literal: action.literal,
+          ignoreCase: action.ignoreCase,
+          limit: action.limit,
+          deny: (rel) => session.pathAllowed(rel)
+        });
+        session.fsActions.push({
+          action: "grep",
+          pattern: result.pattern,
+          base: result.base,
+          matches: result.matches.length,
+          scanned: result.scanned,
+          truncated: result.truncated
+        });
+        actionHistory.push(
+          `grep ${action.pattern} -> ${result.matches.length} match(es) in ${result.scanned} file(s)`
+        );
+        latest =
+          `grep ${result.pattern} in ${result.base}: ${result.matches.length} match(es) in ` +
+          `${result.scanned} file(s)${result.truncated ? " (truncated)" : ""}.\n` +
+          (result.matches
+            .slice(0, 30)
+            .map((item) => `${item.path}:${item.line}: ${item.text}`)
+            .join("\n") || "(none)");
+        if (!options.json) {
+          uiAction(
+            glyph.search,
+            "grep",
+            `${blue(action.pattern)} ${dim(`${result.matches.length} match${result.matches.length === 1 ? "" : "es"}`)}`
+          );
+        }
+      } else if (action.action === "move") {
+        const movePermission = session.requirePermission("move", action.from);
+        session.assertPathAllowed(action.to);
+        if (movePermission === "ask" || action.overwrite) {
+          await confirmFsMutation(
+            action.overwrite ? "overwrite" : "move",
+            `move ${action.from} -> ${action.to}${action.overwrite ? " (replacing the destination if it exists)" : ""}`
+          );
+        }
+        const result = await moveEntry(session.root, action.from, action.to, {
+          allowOutside: session.allowOutsideWrites,
+          overwrite: action.overwrite
+        });
+        session.fsActions.push({ action: "move", ...result });
+        fsExpectation.satisfied = fsExpectation.satisfied || fsExpectation.move;
+        actionErrors = 0;
+        noteProgress();
+        readCache.clear();
+        tree = await buildTree(session.root, ".", {
+          maxDepth: 5,
+          maxEntries: 250,
+          ignore: projectIgnore
+        });
+        actionHistory.push(`move ${result.from} -> ${result.to} (verified)`);
+        latest =
+          `move ${result.from} -> ${result.to}: ${result.moved ? "moved" : "unchanged"}.\n` +
+          `Verified on disk: ${JSON.stringify(result.verified)}\n` +
+          "The destination exists and the source is gone. Continue, or call done.";
+        if (!options.json) {
+          uiAction(glyph.move, "move", `${blue(result.from)} ${dim("->")} ${blue(result.to)}`);
+        }
+      } else if (action.action === "trash") {
+        session.requirePermission("trash", action.path);
+        if (session.permissionMode !== "full") {
+          await confirmFsMutation(
+            "trash",
+            `move ${action.path} to the recoverable aimode trash folder`
+          );
+        }
+        const result = await trashEntry(session.root, action.path, {
+          allowOutside: session.allowOutsideWrites
+        });
+        session.fsActions.push({ action: "trash", ...result });
+        fsExpectation.satisfied = fsExpectation.satisfied || fsExpectation.trash;
+        actionErrors = 0;
+        noteProgress();
+        readCache.clear();
+        tree = await buildTree(session.root, ".", {
+          maxDepth: 5,
+          maxEntries: 250,
+          ignore: projectIgnore
+        });
+        actionHistory.push(`trash ${result.path} -> ${result.trashPath} (verified)`);
+        latest =
+          `trash ${result.path}: removed from its location and verified.\n` +
+          `Recoverable copy: ${result.trashPath}\n` +
+          "Tell the user where the trash copy is. Continue, or call done.";
+        if (!options.json) {
+          uiAction(glyph.trash, "trash", `${blue(result.path)} ${dim("-> trash")}`);
+        }
+      } else if (action.action === "shell") {
+        if (!session.allowShell) {
+          throw new AimodeError(
+            "Shell access is disabled for this run. The user can enable it with /shell on or --allow-shell.",
+            2,
+            true
+          );
+        }
+        const shellPermission = session.requirePermission("shell");
+        if (session.shellDenied(action.command)) {
+          throw new AimodeError(
+            `Refusing this command: it matches a shellDeny rule in the permission config.`,
+            2,
+            true
+          );
+        }
+        if (options.dryRun) {
+          throw new AimodeError(
+            "Shell commands are disabled during --dry-run because they could write files.",
+            2,
+            true
+          );
+        }
+
+        const readOnlyShell = shellLooksReadOnly(action.command);
+        const shellKey = normalizeShellCommand(action.command).toLowerCase();
+        const shellSeen = (shellRepeatCounts.get(shellKey) || 0) + 1;
+        shellRepeatCounts.set(shellKey, shellSeen);
+        const shellRepeatLimit = readOnlyShell ? 1 : 2;
+        if (shellSeen > shellRepeatLimit) {
+          stopReason = readOnlyShell
+            ? `Stopped because the agent repeated the same read-only shell command ` +
+              `(${clip(action.command, 160)}) without making progress. The file content is already in context.`
+            : `Stopped because the agent repeated the same shell command ` +
+              `(${clip(action.command, 160)}) without making progress.`;
+          summary = stopReason;
+          actionHistory.push(stopReason);
+          if (!options.json) uiWarning(stopReason);
+          break;
+        }
+
+        let approved =
+          shellPermission === "allow" ||
+          session.shellAllowed(action.command) ||
+          options.shellAutoApprove === true ||
+          (options.shellAutoApprove === undefined &&
+            options.yes === true &&
+            options.allowShell === true);
+        if (!approved) {
+          if (!session.io?.isTTY || options.json) {
+            throw new AimodeError(
+              "The agent wants to run a shell command, but this run is not interactive. " +
+                "Re-run with --allow-shell --yes (or --full-control) to approve commands automatically.",
+              2,
+              true
+            );
+          }
+          console.log();
+          console.log(`  ${dim(glyph.top + glyph.rule)} ${yellow("shell request")}`);
+          console.log(`  ${dim(glyph.bar)} ${accent(glyph.shell)} ${action.command}`);
+          if (action.cwd) console.log(`  ${dim(glyph.bar)} ${dim("in")} ${action.cwd}`);
+          console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
+          const answer = await session.io.ask(
+            `${accent(glyph.arrow + " ")}Run this command? [y/N] `
+          );
+          if (answer === null) throw new AimodeError("Request cancelled.");
+          approved = /^(?:y|yes)$/i.test(String(answer).trim());
+        }
+
+        if (!approved) {
+          actionHistory.push(`shell declined: ${clip(action.command, 200)}`);
+          latest =
+            "The user declined to run that command. Do not retry it; choose a different approach or call done.";
+          if (!options.json) uiNote("declined");
+        } else {
+          if (!options.json) {
+            uiAction(
+              glyph.shell,
+              "shell",
+              `${blue(clip(action.command, 160))}${action.cwd ? ` ${dim(`in ${action.cwd}`)}` : ""}`
+            );
+          }
+          const shellResult = await runShell(
+            session,
+            action.command,
+            action.cwd,
+            action.timeout,
+            options
+          );
+          const status = shellResult.timedOut
+            ? `timed out after ${shellResult.timeout} ms`
+            : `exit code ${shellResult.code === null ? "(no exit code)" : shellResult.code}`;
+          actionHistory.push(`shell: ${clip(action.command, 160)} -> ${status}`);
+          const succeeded = !shellResult.timedOut && shellResult.code === 0;
+          const inWorkspace =
+            keyFor(shellResult.cwd) === keyFor(session.root) ||
+            isInside(session.root, shellResult.cwd);
+          const installCommand = inWorkspace && commandLooksLikeInstall(action.command);
+          const verifyCommand =
+            inWorkspace && commandLooksLikeVerification(action.command, project);
+          if (installCommand) {
+            verification.installOk = succeeded;
+            verification.lastCommand = action.command;
+            if (!succeeded) verification.lastFailure = status;
+          }
+          if (verifyCommand) {
+            verification.verifyOk = succeeded;
+            verification.lastCommand = action.command;
+            verification.lastFailure = succeeded ? "" : status;
+          }
+          latest =
+            `Shell command finished (${status}).\n` +
+            `Command: ${action.command}\n` +
+            `Directory: ${shellResult.cwd}\n` +
+            `stdout${shellResult.stdoutTruncated ? " (truncated; tail omitted)" : ""}:\n${shellResult.stdout || "(empty)"}\n` +
+            `stderr${shellResult.stderrTruncated ? " (truncated; tail omitted)" : ""}:\n${shellResult.stderr || "(empty)"}\n` +
+            (readOnlyShell
+              ? "This command only read files; the read cache was kept. " +
+                "Do not run the same read command again: use the file content already in context, then make the edit."
+              : "Files may have changed; the read cache was cleared. If you need to edit a file, read it again first.");
+          if (installCommand || verifyCommand) {
+            latest +=
+              `\nVerification status: ${installCommand ? "install " : ""}` +
+              `${verifyCommand ? "build/test " : ""}${succeeded ? "passed" : "FAILED"}.`;
+            if (!succeeded) {
+              latest +=
+                " Fix the actual error, apply the changed files, and rerun the verification. Do not repeat the same failing command unchanged.";
+            }
+          }
+          if (!options.json) {
+            const rail = `  ${dim(glyph.bar)} `;
+            if (shellResult.stdout) console.log(indentBlock(shellResult.stdout, rail));
+            if (shellResult.stderr) {
+              process.stderr.write(indentBlock(shellResult.stderr, rail) + "\n");
+            }
+            if (shellResult.timedOut) {
+              uiWarning(`command timed out after ${shellResult.timeout} ms`);
+            } else if (shellResult.code !== 0) {
+              uiWarning(`exit code ${shellResult.code}`);
+            } else {
+              uiSuccess("exit 0");
+            }
+          }
+          if (!readOnlyShell) {
+            readCache.clear();
+            // A mutating command may have changed the source after a successful
+            // build/test, so the old verification result is no longer evidence.
+            if (!installCommand && !verifyCommand) {
+              verification.verifyOk = false;
+              verification.lastFailure = "";
+              project = await projectWorkflowInfo(session.root, staged);
+            }
+            // A mutating command may be real progress, but keep its repeat
+            // counter so running the exact same command forever still stops.
+            noteProgress({ keepShellRepeats: true });
+            tree = await buildTree(session.root, ".", {
+              maxDepth: 5,
+              maxEntries: 250,
+              ignore: projectIgnore
+            });
+          }
+        }
+      } else if (action.action === "write") {
+        const result = await session.stageWrite(action.path, action.content);
+        if (result.changed) {
+          actionErrors = 0;
+          noteProgress();
+          const stagedChange = [...staged.values()].find((item) => item.rel === result.rel);
+          const newText = stagedChange?.newText ?? action.content;
+          const normalizedText = String(newText).replace(/\r\n?/g, "\n");
+          const totalLines = normalizedText.split("\n").length;
+          readCache.set(result.rel, {
+            rel: result.rel,
+            content: newText,
+            full: true,
+            startLine: 1,
+            endLine: totalLines,
+            totalLines,
+            truncated: false,
+            hash: hashBytes(Buffer.from(newText, "utf8")),
+            seq: ++readSeq,
+            staged: true
+          });
+          actionHistory.push(`staged ${result.rel} (${action.content.length} chars)`);
+          const projectNote = await refreshProjectAfterStage(result.rel);
+          // Progress, not a raw repetition count: exact repeats and
+          // near-identical tweaks stop, while a materially different
+          // revision of the same file is allowed.
+          const progress = writeProgress.get(result.rel) || {
+            lastText: "",
+            nearIdentical: 0,
+            versions: new Map(),
+            noChange: 0
+          };
+          const canonical = canonicalText(newText);
+          const version = hashBytes(Buffer.from(canonical, "utf8"));
+          const seen = (progress.versions.get(version) || 0) + 1;
+          progress.versions.set(version, seen);
+          const similarity = progress.lastText
+            ? revisionSimilarity(progress.lastText, newText)
+            : 0;
+          progress.nearIdentical =
+            similarity >= NEAR_IDENTICAL_SIMILARITY ? progress.nearIdentical + 1 : 0;
+          progress.lastText = newText;
+          progress.noChange = 0;
+          writeProgress.set(result.rel, progress);
+
+          const stagedList = clip(
+            [...staged.values()].map((item) => item.rel).join(", "),
+            500
+          );
+          latest =
+            `Staged complete file ${result.rel} (${action.content.length} chars).\n` +
+            `Staged files: ${stagedList}${projectNote}\n` +
+            (packageChanged && project.verify
+              ? `Before done, apply the files so shell can see them, then install if needed and run ${project.verify}.`
+              : "Continue staging the remaining files. When the implementation is staged, call apply before running install/build/test; call done only after verification passes.") +
+            " Do not read the same file again just to verify it; the CLI already has the complete staged content.";
+          if (!options.json) uiAction(glyph.write, "write", blue(result.rel));
+          if (seen >= 2) {
+            stopReason =
+              `Stopped because the agent staged ${result.rel} with content it had ` +
+              "already staged (it returned to an earlier version).";
+            summary = stopReason;
+            actionHistory.push(stopReason);
+            if (!options.json) uiWarning(stopReason);
+            break;
+          }
+          if (progress.nearIdentical >= 2) {
+            stopReason =
+              `Stopped because the agent staged ${result.rel} ` +
+              `${progress.nearIdentical + 1} times in a row with only ` +
+              "near-identical changes.";
+            summary = stopReason;
+            actionHistory.push(stopReason);
+            if (!options.json) uiWarning(stopReason);
+            break;
+          }
+          if (progress.nearIdentical === 1) {
+            latest +=
+              "\nNote: this revision is nearly identical to the previous staged " +
+              "version. Make a materially different change, or continue to apply/verification.";
+          }
+        } else {
+          if (readCache.get(result.rel)?.staged) readCache.delete(result.rel);
+          actionHistory.push(`write ${result.rel} produced no change`);
+          const progress = writeProgress.get(result.rel) || {
+            lastText: "",
+            nearIdentical: 0,
+            versions: new Map(),
+            noChange: 0
+          };
+          progress.noChange = (progress.noChange || 0) + 1;
+          writeProgress.set(result.rel, progress);
+          latest =
+            `Writing ${result.rel} produced no change because the content is identical. ` +
+            "Rewriting it cannot fix a broken UI. Do not write it again. Diagnose instead: " +
+            "read the linked CSS/JS files, list the folder, or use shell to inspect the page. " +
+            "If the file is already correct, continue to apply/verification; otherwise make a materially different change.";
+          if (!options.json) uiAction(glyph.dot, "unchanged", blue(result.rel), yellow);
+          if (progress.noChange >= 3) {
+            stopReason =
+              `Stopped because the agent wrote ${result.rel} ${progress.noChange} times in a row ` +
+              "without changing it.";
+            summary = stopReason;
+            actionHistory.push(stopReason);
+            if (!options.json) uiWarning(stopReason);
+            break;
+          }
+        }
+      } else if (action.action === "edit") {
+        const result = await session.stageEdit(
+          action.path,
+          action.old,
+          action.new,
+          action.replaceAll
+        );
+        if (result.changed) {
+          actionErrors = 0;
+          noteProgress();
+          const stagedChange = [...staged.values()].find((item) => item.rel === result.rel);
+          const newText = stagedChange?.newText ?? "";
+          const normalizedText = String(newText).replace(/\r\n?/g, "\n");
+          const totalLines = normalizedText.split("\n").length;
+          readCache.set(result.rel, {
+            rel: result.rel,
+            content: newText,
+            full: true,
+            startLine: 1,
+            endLine: totalLines,
+            totalLines,
+            truncated: false,
+            hash: hashBytes(Buffer.from(newText, "utf8")),
+            seq: ++readSeq,
+            staged: true
+          });
+          actionHistory.push(
+            `edited ${result.rel} (${result.occurrences} replacement${result.occurrences === 1 ? "" : "s"})`
+          );
+          const projectNote = await refreshProjectAfterStage(result.rel);
+          const matchNote = result.relaxed
+            ? " It matched after normalizing whitespace/indentation, so review the diff and keep the file's indentation in later edits."
+            : " The exact text was found and replaced.";
+          latest =
+            `Patched ${result.rel} (${result.occurrences} replacement${result.occurrences === 1 ? "" : "s"}).` +
+            `${matchNote} The complete updated file is staged. ` +
+            `Continue with the next file, then apply and verify.${projectNote}`;
+          if (!options.json) {
+            uiAction(
+              glyph.edit,
+              "edit",
+              `${blue(result.rel)}${
+                result.relaxed ? ` ${dim("whitespace-tolerant match")}` : ""
+              }`
+            );
+          }
+        } else {
+          actionHistory.push(`edit ${result.rel} produced no change`);
+          latest =
+            `Editing ${result.rel} produced no change: the replacement is identical to the old text. ` +
+            "If the requested code is already correct, continue to apply/verification. Otherwise change the new text.";
+          if (!options.json) uiAction(glyph.dot, "unchanged", blue(result.rel), yellow);
+        }
+      } else if (action.action === "plan") {
+        plan = action.steps;
+        const planText = plan.map((item, index) => `${index + 1}. ${item}`).join("\n");
+        actionHistory.push(`plan: ${clip(plan.join(" | "), 500)}`);
+        latest =
+          `Plan recorded:\n${planText}\n` +
+          "Continue with the first incomplete step. Update the plan when a step is finished or the approach changes.";
+        if (!options.json) {
+          uiAction(glyph.plan, "plan", dim(`${plan.length} step${plan.length === 1 ? "" : "s"}`));
+          for (const [index, step] of plan.entries()) {
+            console.log(`     ${dim(`${index + 1}.`)} ${clip(step, 160)}`);
+          }
+        }
+      } else if (action.action === "apply") {
+        const applied = await applyCheckpoint();
+        if (applied.empty) {
+          latest =
+            "There are no staged changes to apply. Stage the implementation first, then call apply.";
+        } else if (applied.invalid) {
+          latest =
+            `Your staged files failed validation, so they were not applied:\n${clip(applied.detail, 1800)}\n` +
+            "Fix the reported file with a complete write or a targeted edit, then call apply again.";
+        } else if (applied.declined) {
+          latest =
+            "The user declined to apply the staged files. Do not retry the same apply. Continue with safe work or call done to leave the changes staged.";
+          actionHistory.push("apply declined by user");
+        } else {
+          const appliedList = applied.preview.map((item) => item.path).join(", ");
+          let hint =
+            `Applied ${applied.preview.length} file change${applied.preview.length === 1 ? "" : "s"} to disk: ${appliedList}.\n` +
+            "The files are now visible to shell commands; the CLI read cache was cleared.";
+          if (project.invalid) {
+            hint += "\npackage.json is invalid JSON. Fix it before installing or building.";
+          } else if (project.verify) {
+            hint +=
+              `\nVerification: run ${project.install} if dependencies are missing, then ${project.verify}.` +
+              " If it fails, read the actual error, fix the file, apply again, and rerun.";
+          } else if (project.hasPackage) {
+            hint +=
+              "\nNo build/test script was detected in package.json. Run whatever check fits the change, or explain why verification is unavailable.";
+          } else {
+            hint +=
+              "\nRun the project's real build/test command if one exists, or use shell to inspect the result.";
+          }
+          if (!session.allowShell) {
+            hint +=
+              "\nShell is disabled for this run, so verification cannot run here. State the exact command the user should run in done.summary.";
+          }
+          latest = hint;
+          actionHistory.push(`applied ${applied.preview.length} file(s): ${clip(appliedList, 300)}`);
+          if (!options.json) {
+            uiSuccess(
+              `applied ${applied.preview.length} file change${applied.preview.length === 1 ? "" : "s"}`
+            );
+          }
+        }
+      } else if (action.action === "ask") {
+        if (!session.io?.isTTY || options.json) {
+          throw new AimodeError(
+            `AI Mode asked a question, but this run is not interactive:\n${action.question}\n` +
+              "Run aimode in a terminal or provide a more specific request."
+          );
+        }
+        const normalizedAsk = String(action.question || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
+        if (normalizedAsk && normalizedAsk === lastAskQuestion) {
+          askRepeats += 1;
+        } else {
+          lastAskQuestion = normalizedAsk;
+          askRepeats = 0;
+        }
+        if (askRepeats >= 1) {
+          stopReason =
+            "Stopped because the agent asked the same question again without making progress: " +
+            `"${clip(action.question, 200)}"`;
+          summary = stopReason;
+          actionHistory.push(stopReason);
+          if (!options.json) uiWarning(stopReason);
+          break;
+        }
+        console.log();
+        console.log(`  ${dim(glyph.top + glyph.rule)} ${accent("question")}`);
+        console.log(indentBlock(action.question, `  ${dim(glyph.bar)} `));
+        console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
+        const answer = await session.io.ask(`  ${accent(glyph.arrow + " ")}`);
+        if (answer === null) throw new AimodeError("Request cancelled.");
+        const answerText = String(answer);
+        const dirChange = parseDirectoryChange(answerText);
+        let answerNote = "";
+        const discardedBeforeSwitch = dirChange
+          ? [...staged.values()].map((item) => item.rel)
+          : [];
+        if (dirChange) {
+          let switched;
+          try {
+            switched = await setWorkspace(session, dirChange);
+          } catch (error) {
+            summary = `Could not change directory: ${error.message}`;
+            finished = false;
+            actionHistory.push(summary);
+            if (!options.json) uiWarning(summary);
+            break;
+          }
+          if (switched.same) {
+            answerNote = `You are already in workspace ${switched.root}. `;
+            actionHistory.push(`workspace unchanged: ${switched.root}`);
+            if (!options.json) {
+              uiAction(glyph.arrow, "root", `${blue(switched.root)} ${dim("unchanged")}`);
+            }
+          } else {
+            staged.clear();
+            readCache.clear();
+            session.staged = staged;
+            summary = `Workspace changed to: ${switched.root}\nTell me what you want to do here.`;
+            if (discardedBeforeSwitch.length) {
+              summary += `\nDiscarded ${discardedBeforeSwitch.length} staged change(s) from the previous workspace: ${discardedBeforeSwitch.join(", ")}`;
+            }
+            if (switched.hadUndo) {
+              summary += "\nNote: /undo still restores the previous workspace's last change set.";
+            }
+            actionHistory.push(`workspace changed to ${switched.root}`);
+            if (!options.json) uiAction(glyph.arrow, "root", blue(switched.root));
+            finished = true;
+            break;
+          }
+        }
+        // A user answer can legitimately change direction, including reverting
+        // to an earlier version, so start a fresh revision history.
+        writeProgress.clear();
+        noteProgress();
+        userAnswers.push({ question: action.question, answer: answerText });
+        actionHistory.push(`asked user: ${clip(action.question, 200)}`);
+        actionHistory.push(`user answered: ${clip(answerText, 400)}`);
+        latest =
+          `You asked: ${clip(action.question, 500)}\n` +
+          `The user answered: ${clip(answerText, 2000)}\n` +
+          (answerNote ? `${answerNote}\n` : "") +
+          "Use this answer now. Do not ask the same question again.";
+        const local = localAnswer(answerText, session);
+        if (local) {
+          actionHistory.push(`local answer: ${clip(local, 300)}`);
+          latest += `\nThe CLI answered locally: ${clip(local, 1500)}`;
+          if (!options.json) uiAction(glyph.local, "local", dim(clip(local, 300)));
+        }
+      } else if (action.action === "done") {
+        let finishBlocked = false;
+        if (staged.size) {
+          try {
+            await validateStaged(staged, session.workDir, options.noCheck, session.root);
+          } catch (error) {
+            validationFailures += 1;
+            const detail = String(error?.message || error);
+            const firstLine = detail.split("\n")[0];
+            notices.push(detail);
+            actionHistory.push(`validation error: ${clip(firstLine, 300)}`);
+            latest =
+              `Your staged files failed validation:\n${clip(detail, 1800)}\n` +
+              "Fix the reported file with a complete write or a targeted edit, then call done again. " +
+              "Do not repeat the same invalid content. If HTML tags are reported missing, " +
+              "encode every < as \\u003c and every > as \\u003e in content.";
+            if (!options.json) {
+              uiWarning(`${firstLine} (asking the agent to fix it)`);
+            }
+            if (validationFailures >= 3) {
+              throw new AimodeError(
+                `Staged files still fail validation after ${validationFailures} attempts: ${detail}`,
+                2
+              );
+            }
+            finishBlocked = true;
+          }
+        }
+        if (!finishBlocked) validationFailures = 0;
+        if (
+          !finishBlocked &&
+          packageChanged &&
+          project.verify &&
+          session.allowShell &&
+          !options.dryRun &&
+          (!verification.verifyOk || Boolean(verification.lastFailure))
+        ) {
+          if (verificationGateRounds < 2) {
+            verificationGateRounds += 1;
+            let message = "Verification is required before done.\n";
+            if (staged.size) {
+              message +=
+                "Staged files are not on disk yet. Call apply first so shell commands can see them.\n";
+            }
+            if (!verification.installOk) {
+              message += `Install dependencies if needed: ${project.install}\n`;
+            }
+            message += `Run the project verification command: ${project.verify}\n`;
+            if (verification.lastFailure) {
+              message += `Last verification result: ${verification.lastFailure}\n`;
+            }
+            message +=
+              "If it fails, read the actual stdout/stderr, fix the root cause, call apply again, and rerun the verification. " +
+              "Then call done with the verification result in summary.";
+            latest = message;
+            actionHistory.push("verification required before done");
+            if (!options.json) {
+              uiAction(glyph.ring, "verify", dim(`${project.verify} required before done`), yellow);
+            }
+            finishBlocked = true;
+          } else {
+            const warning = `Finished without a successful verification (${project.verify}).`;
+            notices.push(warning);
+            if (!options.json) uiWarning(warning);
+          }
+        }
+        if (!finishBlocked && fsExpectationPending(fsExpectation)) {
+          const wanted = [
+            fsExpectation.folder ? "create a folder or directory" : "",
+            fsExpectation.move ? "move or rename a path" : "",
+            fsExpectation.trash ? "delete or remove a path" : ""
+          ]
+            .filter(Boolean)
+            .join(", ");
+          if (fsExpectation.blocked < 1) {
+            fsExpectation.blocked += 1;
+            finishBlocked = true;
+            latest =
+              `The request asks you to ${wanted}, but no verified filesystem action has succeeded. ` +
+              "The path was NOT created, moved, or deleted.\n" +
+              "Use mkdir, move, or trash. Never use echo, print, or a command that only prints the path: " +
+              "printing a path does not create it. If a shell command already changed the path, call stat on it " +
+              "to prove it exists, then call done. Do not claim success without a verified tool result.";
+            actionHistory.push("filesystem evidence required before done");
+            notices.push(`Filesystem action still required before done: ${wanted}.`);
+            if (!options.json) {
+              uiAction(glyph.ring, "verify", dim(`${wanted} required before done`), yellow);
+            }
+          } else {
+            throw new AimodeError(
+              `The request asked you to ${wanted}, but no verified filesystem action succeeded. ` +
+                "Nothing was created, moved, or deleted. The summary was not accepted. " +
+                "Use stat to prove the result of a shell move or delete, then call done again.",
+              2
+            );
+          }
+        }
+        if (!finishBlocked) {
+          const canReview =
+            staged.size > 0 && reviewRounds < 1 && (stepLimit === 0 || steps < stepLimit);
+          if (canReview) {
+            reviewRounds += 1;
+            actionHistory.push("review requested before apply");
+            latest =
+              "Before the CLI applies these changes, review them against the user's request.\n" +
+              "Do not simply resend the files. Inspect the staged content and any linked files, and check:\n" +
+              "- every HTML tag is closed and every linked CSS/JS file exists;\n" +
+              "- IDs/classes used by JavaScript exist in the HTML;\n" +
+              "- the requested UI is actually present (inputs, labels, buttons), not just container markup;\n" +
+              "- no placeholder, diff, ellipsis, or identical content was staged.\n" +
+              "If you find a real problem, fix it now with a complete write or a targeted edit. If not, call done " +
+              "with a short review summary. Return exactly one JSON action.";
+            if (!options.json) {
+              uiAction(glyph.ring, "review", dim("staged changes before apply"), yellow);
+            }
+          } else {
+            summary = action.summary || "Done.";
+            finished = true;
+            actionHistory.push("done");
+            if (!options.json) {
+              uiAction(glyph.check, "done", "", green);
+            }
+            break;
+          }
+        }
+      }
+    } catch (error) {
+      if (error instanceof AimodeError && error.recoverable) {
+        actionErrors += 1;
+        notices.push(error.message);
+        actionHistory.push(`error: ${error.message}`);
+        latest = `The action failed: ${error.message}\nReturn a corrected action or use ask.`;
+        if (!options.json) uiWarning(error.message);
+        if (actionErrors >= 4) throw error;
+      } else {
+        throw error;
+      }
+    }
+
+    if (action.action !== "list") {
+      lastListPath = "";
+      listRepeats = 0;
+    }
+    if (stepLimit === 0 || steps < stepLimit) await sleep(options.stepDelay);
+  }
+
+  if (!finished && !summary) {
+    summary =
+      stepLimit > 0 && steps >= stepLimit
+        ? `Stopped after the configured step cap (${stepLimit}) before the agent finished.`
+        : stopReason || "Stopped before the agent finished.";
+  } else if (!summary) {
+    summary = "Done.";
+  }
+
+  // After a stall, give the agent a bounded chance to fix invalid staged code
+  // before giving up. It may read/rewrite the reported file or call done.
+  async function repairStagedSyntax(initialDetail) {
+    let detail = initialDetail;
+    let sawDone = false;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      if (stepLimit > 0 && steps >= stepLimit) break;
+      if (attempt > 1 && Number(options.stepDelay) > 0) {
+        await sleep(options.stepDelay);
+      }
+      const repairPrompt = (() => {
+        try {
+          return buildPrompt({
+            request,
+            root: session.root,
+            allowOutsideReads: session.allowOutsideReads,
+            allowOutsideWrites: session.allowOutsideWrites,
+            tree,
+            git,
+            attachments,
+            attachedNames,
+            attachmentsProvided: false,
+            readContext: buildReadContext(readCache, readContextBudget),
+            userAnswers,
+            completed: session.completed,
+            actionHistory,
+            latest:
+              `Your staged files failed validation:\n${clip(detail, 1800)}\n` +
+              "Fix the reported file NOW with one complete write or one targeted edit, then call done. " +
+              "The complete staged content is shown above. Do not repeat the same invalid content. " +
+              "If HTML tags are reported missing, encode every < as \\u003c and every > as \\u003e in content.",
+            step: steps + 1,
+            maxSteps: stepLimit,
+            staged,
+            plan,
+            applied: [...new Set(appliedChanges.map((change) => change.path))],
+            projectHint: projectWorkflowText(project),
+          projectInstructions,
+            nonce,
+            maxPromptChars: promptCap,
+            allowShell: session.allowShell
+          });
+        } catch (error) {
+          detail = error.message;
+          return "";
+        }
+      })();
+      if (!repairPrompt) break;
+
+      const thinking = { label: "repairing", detail: `attempt ${attempt}/3` };
+      if (!options.json) uiThinking(thinking.label, thinking.detail);
+      let answer;
+      try {
+        answer = await callDirectWithVerification(
+          session,
+          repairPrompt,
+          options,
+          session.workDir,
+          [],
+          thinking,
+          () => {
+            notices.push(
+              "Google requested human verification during repair; retrying after the check."
+            );
+          }
+        );
+      } catch (error) {
+        if (!options.json) uiClearThinking();
+        if (error.humanVerification) throw error;
+        notices.push(error.message);
+        actionHistory.push(`repair failed: ${clip(error.message, 300)}`);
+        return false;
+      }
+      if (!options.json) uiClearThinking();
+      steps += 1;
+
+      const parsed = parseAction(answer, nonce);
+      if (!parsed.ok) {
+        const usageLimit = detectUsageLimitReply(answer);
+        if (usageLimit) {
+          actionHistory.push("stopped during repair: Google AI Mode usage limit reached");
+          throw createUsageLimitError(usageLimit);
+        }
+        detail = `Your previous reply was not a usable action: ${parsed.error}\nReturn exactly one JSON action object.`;
+        actionHistory.push(`repair error: ${clip(parsed.error, 300)}`);
+        continue;
+      }
+      const action = parsed.action;
+      if (action.action === "write" || action.action === "edit") {
+        try {
+          const result =
+            action.action === "write"
+              ? await session.stageWrite(action.path, action.content)
+              : await session.stageEdit(action.path, action.old, action.new, action.replaceAll);
+          if (result.changed) {
+            const stagedChange = [...staged.values()].find((item) => item.rel === result.rel);
+            const newText = stagedChange?.newText ?? "";
+            const normalizedText = String(newText).replace(/\r\n?/g, "\n");
+            const totalLines = normalizedText.split("\n").length;
+            readCache.set(result.rel, {
+              rel: result.rel,
+              content: newText,
+              full: true,
+              startLine: 1,
+              endLine: totalLines,
+              totalLines,
+              truncated: false,
+              hash: hashBytes(Buffer.from(newText, "utf8")),
+              seq: ++readSeq,
+              staged: true
+            });
+            actionHistory.push(
+              `repair ${action.action === "write" ? "staged" : "edited"} ${result.rel}`
+            );
+            if (!options.json) uiAction(glyph.repair, "repair", blue(result.rel), yellow);
+          } else {
+            detail = `${action.action === "write" ? "Writing" : "Editing"} ${result.rel} produced no change; the staged content is still invalid.`;
+            actionHistory.push(`repair ${action.action} ${result.rel} produced no change`);
+          }
+        } catch (error) {
+          detail = error.message;
+          actionHistory.push(`repair error: ${clip(error.message, 300)}`);
+          continue;
+        }
+      } else if (action.action === "read") {
+        try {
+          const read = await session.readForAgent(action.path, action.start, action.end);
+          const entry = {
+            rel: read.rel,
+            content: read.content,
+            full: read.full,
+            startLine: read.startLine,
+            endLine: read.endLine,
+            totalLines: read.totalLines,
+            truncated: read.truncated,
+            hash: read.hash,
+            seq: ++readSeq
+          };
+          readCache.set(read.rel, entry);
+          detail = `Read ${read.rel}. Now fix the file named in the validation error with one complete write or one targeted edit, then call done.`;
+          actionHistory.push(`repair read ${read.rel}`);
+          continue;
+        } catch (error) {
+          detail = error.message;
+          actionHistory.push(`repair error: ${clip(error.message, 300)}`);
+          continue;
+        }
+      } else if (action.action === "done") {
+        summary = action.summary || summary;
+        sawDone = true;
+        actionHistory.push("repair done");
+      } else {
+        detail =
+          "Only read, write, edit, or done is allowed while fixing syntax. " +
+          "Fix the reported file with one complete write or one targeted edit, then call done.";
+        actionHistory.push(`repair rejected ${action.action}`);
+        continue;
+      }
+
+      try {
+        await validateStaged(staged, session.workDir, options.noCheck, session.root);
+        if (sawDone) finished = true;
+        return true;
+      } catch (error) {
+        detail = String(error?.message || error);
+        notices.push(detail);
+        actionHistory.push(`syntax error: ${clip(detail.split("\n")[0], 300)}`);
+        if (!options.json) uiWarning(detail.split("\n")[0]);
+      }
+    }
+    return false;
+  }
+
+  // If the agent stalls after staging complete files, do not throw the work
+  // away. Validate the staged files and let the user approve applying them.
+  // Invalid syntax triggers a bounded repair pass and still blocks a bad apply.
+  let salvaged = false;
+  if (!finished) {
+    if (staged.size && options.dryRun) {
+      salvaged = true;
+    } else if (staged.size) {
+      try {
+        await validateStaged(staged, session.workDir, options.noCheck, session.root);
+        salvaged = true;
+      } catch (error) {
+        const detail = String(error?.message || error);
+        notices.push(detail);
+        if (!options.json) uiWarning(detail.split("\n")[0]);
+        if (stepLimit === 0 || steps < stepLimit) {
+          const repaired = await repairStagedSyntax(detail);
+          if (repaired) {
+            salvaged = true;
+          } else {
+            summary =
+              "Automatic syntax repair did not produce valid staged files; nothing was applied.\n" +
+              summary;
+          }
+        }
+      }
+    }
+  }
+
+  const finalChanges = await session.preview(staged);
+  const changes = [...appliedChanges, ...finalChanges];
+  session.lastPreview = changes;
+  if (finalChanges.length) {
+    session.printPreview(summary, finalChanges);
+  } else if (changes.length) {
+    if (!options.json) printAssistantSummary(summary);
+  } else {
+    session.printPreview(summary, []);
+  }
+
+  const pendingBackups = [...appliedBackupFiles];
+  if (!finished) {
+    if (!salvaged) {
+      if (!options.json) {
+        uiWarning(
+          staged.size
+            ? "Staged changes were previewed but not applied because the agent did not finish." +
+                (appliedThisRun ? "\nPreviously applied changes remain on disk." : "")
+            : appliedThisRun
+              ? "The agent did not finish; previously applied changes remain on disk."
+              : "Nothing was applied because the agent did not finish."
+        );
+      }
+      return resultPayload({
+        session,
+        request,
+        summary,
+        steps,
+        notices,
+        changes,
+        applied: appliedThisRun,
+        backups: pendingBackups,
+        dryRun: !appliedThisRun,
+        incomplete: true
+      });
+    }
+    if (!options.json) {
+      if (options.dryRun) {
+        uiWarning(
+          "The agent did not finish. Dry run: staged files are shown but nothing will be written."
+        );
+      } else {
+        uiWarning(
+          `The agent stopped before calling done, but ${finalChanges.length} complete staged ` +
+            `file${finalChanges.length === 1 ? "" : "s"} passed validation.` +
+            (appliedThisRun ? " Previously applied changes remain on disk." : "")
+        );
+      }
+    }
+  }
+
+  if (!changes.length) {
+    return resultPayload({
+      session,
+      request,
+      summary,
+      steps,
+      notices,
+      changes,
+      applied: false,
+      backups: [],
+      dryRun: options.dryRun,
+      incomplete: !finished
+    });
+  }
+
+  if (options.dryRun) {
+    if (!options.json) {
+      console.log();
+      uiWarning("dry run: nothing was written");
+    }
+    return resultPayload({
+      session,
+      request,
+      summary,
+      steps,
+      notices,
+      changes,
+      applied: false,
+      backups: [],
+      dryRun: true,
+      incomplete: !finished
+    });
+  }
+
+  // Everything was already applied during the run. The final done only needs
+  // to report the combined change set and backups.
+  if (!finalChanges.length) {
+    const reportedChanges = await previewAppliedChanges(session.lastApply, session.workDir);
+    if (reportedChanges.length) {
+      session.lastPreview = reportedChanges;
+    }
+    return resultPayload({
+      session,
+      request,
+      summary,
+      steps,
+      notices,
+      changes: reportedChanges.length ? reportedChanges : changes,
+      applied: appliedThisRun,
+      backups: pendingBackups,
+      dryRun: false,
+      incomplete: !finished
+    });
+  }
+
+  session.requirePermission("apply");
+  let approved =
+    options.yes ||
+    session.permissionMode === "accept-edits" ||
+    session.permissionMode === "full";
+  if (!approved) {
+    if (!session.io?.isTTY || options.json) {
+      if (!options.json) {
+        console.log();
+        uiWarning("preview only: re-run with --yes to apply");
+      }
+      return resultPayload({
+        session,
+        request,
+        summary,
+        steps,
+        notices,
+        changes,
+        applied: appliedThisRun,
+        backups: pendingBackups,
+        dryRun: !appliedThisRun,
+        incomplete: true
+      });
+    }
+    const answer = await session.io.ask(
+      `  ${accent(glyph.arrow + " ")}Apply ${finalChanges.length} file change${finalChanges.length === 1 ? "" : "s"}${finished ? "" : " anyway"}? [y/N] `
+    );
+    approved = answer !== null && /^(?:y|yes)$/i.test(answer.trim());
+  }
+
+  if (!approved) {
+    if (!options.json) {
+      console.log();
+      uiNote("not applied");
+    }
+    return resultPayload({
+      session,
+      request,
+      summary,
+      steps,
+      notices,
+      changes,
+      applied: appliedThisRun,
+      backups: pendingBackups,
+      dryRun: false,
+      incomplete: true
+    });
+  }
+
+  const previousApply = session.lastApply;
+  const backups = await session.apply(staged);
+  if (appliedThisRun) {
+    session.lastApply = mergeApplyRecords(previousApply, backups);
+  } else {
+    session.lastApply = { changes: backups };
+    appliedThisRun = true;
+  }
+  const backupPaths = [
+    ...appliedBackupFiles,
+    ...backups.map((item) => item.backup).filter(Boolean)
+  ];
+  const reportedChanges = await previewAppliedChanges(session.lastApply, session.workDir);
+  if (reportedChanges.length) {
+    session.lastPreview = reportedChanges;
+  }
+  if (!finished) {
+    summary = `${summary}\nApplied ${finalChanges.length} complete staged file${
+      finalChanges.length === 1 ? "" : "s"
+    } after approval because the agent stopped before calling done.`;
+  }
+  if (!options.json) {
+    console.log();
+    uiSuccess(`applied ${finalChanges.length} file change${finalChanges.length === 1 ? "" : "s"}`);
+    for (const backup of backups) {
+      if (backup.backup) console.log(`  ${dim(glyph.bar)} ${dim(`backup ${backup.backup}`)}`);
+    }
+    uiNote("/undo restores this change set");
+  }
+  return resultPayload({
+    session,
+    request,
+    summary,
+    steps,
+    notices,
+    changes: reportedChanges.length ? reportedChanges : changes,
+    applied: true,
+    backups: backupPaths,
+    dryRun: false,
+    incomplete: !finished
+  });
+}
+
+function makeIo() {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  rl.on("SIGINT", () => {
+    console.log(`\n  ${dim(glyph.dot)} ${dim("bye")}`);
+    rl.close();
+    process.exit(0);
+  });
+  return {
+    isTTY: true,
+    ask: (question) => rl.question(question),
+    close: () => rl.close()
+  };
+}
+
+function printBanner(session) {
+  if (session.options.json) return;
+  const model = session.options.pro ? "Google AI Mode Pro" : "Google AI Mode";
+  const shell = session.allowShell
+    ? session.options.shellAutoApprove
+      ? "on · auto-approve"
+      : "on · asks first"
+    : "off · /shell on";
+  const writes = session.allowOutsideWrites
+    ? yellow("workspace + outside (explicit)")
+    : "workspace";
+  console.log();
+  console.log(
+    `  ${dim(glyph.top + glyph.rule)} ${accentBold("aimode")} ${dim(`v${VERSION}`)}`
+  );
+  console.log(`  ${dim(glyph.bar)} ${dim(model)} ${dim(glyph.dot)} ${dim("local coding agent")}`);
+  console.log(`  ${dim(glyph.bar)}`);
+  console.log(`  ${dim(glyph.bar)} ${dim("workspace")}  ${session.root}`);
+  console.log(`  ${dim(glyph.bar)} ${dim("writes")}     ${writes}`);
+  console.log(`  ${dim(glyph.bar)} ${dim("shell")}      ${shell}`);
+  console.log(`  ${dim(glyph.bar)} ${dim("mode")}       ${accent(session.permissionMode)}`);
+  if (session.id) {
+    console.log(
+      `  ${dim(glyph.bar)} ${dim("session")}    ${dim(session.id)}` +
+        (session.completed.length ? ` ${dim(`(${session.completed.length} prior)`)}` : "")
+    );
+  }
+  console.log(
+    `  ${dim(glyph.bottom + glyph.rule)} ${dim("/help commands")}  ${dim(glyph.dot)}  ${dim("@file attach")}  ${dim(glyph.dot)}  ${dim("/exit quit")}`
+  );
+  console.log();
+}
+
+function printRunHeader(session, request) {
+  if (session.options.json) return;
+  const oneLine = String(request || "").replace(/\s+/g, " ").trim();
+  console.log();
+  console.log(
+    `  ${dim(glyph.top + glyph.rule)} ${accentBold("aimode")} ${dim(`v${VERSION}`)} ${dim(glyph.dot)} ${dim(session.options.pro ? "Google AI Mode Pro" : "Google AI Mode")}`
+  );
+  console.log(`  ${dim(glyph.bar)} ${dim("request")}  ${clip(oneLine, 120)}`);
+  console.log(`  ${dim(glyph.bottom + glyph.rule)} ${dim(session.root)}`);
+  console.log();
+}
+
+function helpText() {
+  const row = (command, description) =>
+    `  ${cyan(command.padEnd(24))}${dim(description)}`;
+  const noteRow = (label, text) =>
+    wrapBlock(`    ${label.padEnd(9)}`, " ".repeat(13), text)
+      .split("\n")
+      .map((line, index) => {
+        const styled = styleInlineCodes(line);
+        return index === 0 ? styled.replace(label, dim(label)) : styled;
+      })
+      .join("\n");
+  return `${accentBold("aimode")} ${dim("commands")}
+${uiRule("session", 0)}
+${row("/help", "Show this help")}
+${row("/status", "Show workspace and agent state")}
+${row("/info", "Show machine, workspace, and access details")}
+${row("/reset", "Clear attachments and history")}
+${row("/exit", "Quit")}
+${uiRule("workspace", 0)}
+${row("/ls [path]", "List a directory (absolute paths allowed)")}
+${row("/read <path> [a-b]", "Read a file or line range")}
+${row("/add <path>", "Keep a file in the prompt context")}
+${row("/drop <path>", "Remove it from context")}
+${row("/files", "List attached files")}
+${row("/diff", "Show the last preview")}
+${row("/undo", "Restore the last applied change set")}
+${row("/root [dir]", "Show or change the workspace directory")}
+${uiRule("shell", 0)}
+${row("/shell [on|off]", "Show or toggle agent shell access")}
+${row("/run <command>", "Run a shell command yourself")}
+${uiRule("filesystem", 0)}
+${row("/mode [mode]", "plan, ask, accept-edits, or full")}
+${row("/sessions", "List saved sessions for this workspace")}
+${row("/resume <id>", "Resume a saved session")}
+${row("/new", "Start a new session")}
+${uiRule("requests", 0)}
+  Requests can mention files with ${cyan("@path")}:
+    ${dim("@src/app.js add a loading state to the submit button")}
+
+  Or ask naturally:
+    ${dim("what is my current directory?")}
+    ${dim("cd C:\\Users\\HP\\another-project")}
+
+  Access and safety:
+${noteRow(
+    "Files",
+    "The agent can list and read files anywhere on this machine, including absolute paths."
+  )}
+${noteRow(
+    "Writes",
+    "Staged writes and edits are limited to the workspace unless you start with --allow-outside-writes."
+  )}
+${noteRow(
+    "Shell",
+    "Interactive sessions enable shell with approval by default; /shell off disables it, and one-shot runs need --allow-shell."
+  )}
+${noteRow(
+    "Approval",
+    "Commands ask for approval unless you started with --allow-shell --yes or --full-control."
+  )}
+${noteRow(
+    "Safety",
+    "Shell commands run with your full user permissions and their output is sent to Google, so never run commands that dump secrets."
+  )}`;
+}
+
+async function handleCommand(session, line) {
+  const trimmed = line.trim();
+  const spaceIndex = trimmed.search(/\s/);
+  const command = spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex);
+  const arg = spaceIndex === -1 ? "" : trimmed.slice(spaceIndex + 1).trim();
+  if (command === "/help" || command === "/?") {
+    console.log(helpText());
+    return;
+  }
+  if (command === "/exit" || command === "/quit") {
+    throw new ExitRequested();
+  }
+  if (command === "/ls") {
+    const listing = await buildTree(session.root, arg || ".", {
+      maxDepth: 4,
+      maxEntries: 300,
+      allowOutside: session.allowOutsideReads,
+      ignore: await gitignoreFor(session.root)
+    });
+    uiAction(glyph.arrow, "list", blue(arg || "."));
+    console.log(listing);
+    return;
+  }
+  if (command === "/read") {
+    if (!arg) throw new AimodeError("Usage: /read <path> [start-end]");
+    const match = arg.match(/^(.+?)\s+(\d+)-(\d+)$/);
+    const read = await session.readForAgent(
+      match ? match[1] : arg,
+      match ? Number(match[2]) : undefined,
+      match ? Number(match[3]) : undefined
+    );
+    uiAction(
+      glyph.read,
+      "read",
+      `${blue(read.rel)} ${dim(
+        read.full ? "complete" : `lines ${read.startLine}-${read.endLine} of ${read.totalLines}`
+      )}`
+    );
+    if (read.content.length > 8000) {
+      console.log(clip(read.content, 8000));
+      uiNote("Clipped for display only; the agent still has the complete file.");
+    } else {
+      console.log(read.content);
+    }
+    return;
+  }
+  if (command === "/add") {
+    if (!arg) throw new AimodeError("Usage: /add <path>");
+    const added = await session.addAttachment(arg);
+    uiAction(glyph.arrow, "attached", blue(added));
+    return;
+  }
+  if (command === "/drop") {
+    if (!arg) throw new AimodeError("Usage: /drop <path>");
+    if (session.dropAttachment(arg)) uiAction(glyph.dot, "dropped", blue(arg));
+    else uiNote(`not attached ${arg}`);
+    return;
+  }
+  if (command === "/files") {
+    const files = [
+      ...[...session.attached],
+      ...[...session.images].map((file) => `${file} (image)`)
+    ];
+    if (!files.length) {
+      uiNote("no attached files");
+      return;
+    }
+    uiAction(glyph.bullet, "files", dim(`${files.length} attached`));
+    for (const file of files) console.log(`  ${dim(glyph.bar)} ${file}`);
+    return;
+  }
+  if (command === "/diff") {
+    if (!session.lastPreview?.length) {
+      uiNote("no preview in this session yet");
+    } else {
+      printChanges(session.lastPreview);
+    }
+    return;
+  }
+  if (command === "/undo") {
+    const count = await undoChanges(session.lastApply);
+    session.lastApply = null;
+    uiSuccess(`restored ${count} file${count === 1 ? "" : "s"}`);
+    return;
+  }
+  if (command === "/root" || command === "/cd") {
+    if (!arg) {
+      uiAction(glyph.arrow, "workspace:", blue(session.root));
+      uiNote("use /root <directory> to switch");
+      return;
+    }
+    const result = await setWorkspace(session, arg);
+    if (result.same) {
+      uiAction(glyph.arrow, "workspace:", `${blue(result.root)} ${dim("unchanged")}`);
+      return;
+    }
+    uiAction(glyph.arrow, "workspace:", blue(result.root));
+    if (result.hadUndo) {
+      uiWarning("/undo still restores the previous workspace's last change set.");
+    }
+    if (result.hadPreview) uiNote("previous diff preview discarded");
+    return;
+  }
+  if (command === "/shell") {
+    const mode = arg.trim().toLowerCase();
+    if (!mode) {
+      uiAction(
+        glyph.shell,
+        "shell",
+        session.allowShell ? green("enabled") : yellow("disabled")
+      );
+      uiNote("use /shell on or /shell off; --allow-shell enables it at startup");
+      return;
+    }
+    if (mode !== "on" && mode !== "off") {
+      throw new AimodeError("Usage: /shell [on|off]");
+    }
+    session.allowShell = mode === "on";
+    uiAction(glyph.shell, "shell", session.allowShell ? green("enabled") : yellow("disabled"));
+    if (session.allowShell) {
+      uiWarning(
+        "commands run with your full user permissions and their output is sent to Google AI Mode."
+      );
+    }
+    return;
+  }
+  if (command === "/run" || command === "/sh") {
+    if (!arg) throw new AimodeError("Usage: /run <command>");
+    uiAction(glyph.shell, "run", blue(clip(arg, 160)));
+    const result = await runShell(session, arg, undefined, undefined, session.options);
+    const rail = `  ${dim(glyph.bar)} `;
+    if (result.stdout) console.log(indentBlock(result.stdout, rail));
+    if (result.stderr) process.stderr.write(indentBlock(result.stderr, rail) + "\n");
+    if (result.timedOut) uiWarning(`timed out after ${result.timeout} ms`);
+    else if (result.code !== 0) uiWarning(`exit code ${result.code === null ? "(none)" : result.code}`);
+    else uiSuccess("exit 0");
+    session.readRecords.clear();
+    return;
+  }
+  if (command === "/mode") {
+    const requested = normalizePermissionMode(arg);
+    if (!arg.trim()) {
+      uiAction(glyph.ring, "mode", accent(session.permissionMode));
+      uiNote("use /mode plan | ask | accept-edits | full");
+      return;
+    }
+    if (!requested) throw new AimodeError("Usage: /mode [plan|ask|accept-edits|full]");
+    session.permissionMode = requested;
+    uiAction(glyph.ring, "mode", accent(requested));
+    if (requested === "plan") uiNote("read-only: writes, mkdir/move/trash, apply, and shell are blocked");
+    if (requested === "full") uiWarning("no approval prompts; path guards still apply");
+    return;
+  }
+  if (command === "/info") {
+    console.log(session.machineInfo());
+    return;
+  }
+  if (command === "/status") {
+    const attached = [
+      ...[...session.attached],
+      ...[...session.images].map((file) => `${file} (image)`)
+    ];
+    uiCard("status", [
+      ["workspace:", session.root],
+      ["reads:", session.allowOutsideReads ? "workspace and absolute paths" : "workspace only"],
+      [
+        "writes:",
+        session.allowOutsideWrites
+          ? yellow("workspace and absolute paths (explicitly enabled)")
+          : "workspace only"
+      ],
+      ["shell:", session.allowShell ? green("enabled (asks unless --yes)") : yellow("disabled")],
+      ["mode:", accent(session.permissionMode)],
+      [
+        "context:",
+        session.lastPromptChars
+          ? `${session.lastPromptChars} chars (~${Math.ceil(session.lastPromptChars / 4)} tokens)`
+          : "not measured yet"
+      ],
+      ["attached:", attached.length ? attached.join(", ") : dim("(none)")],
+      ["history:", `${session.completed.length} request${session.completed.length === 1 ? "" : "s"}`],
+      [
+        "undo:",
+        session.lastApply ? `${session.lastApply.changes.length} file(s)` : dim("(none)")
+      ]
+    ]);
+    return;
+  }
+  if (command === "/sessions") {
+    const sessions = await listSessions(session.root, 10);
+    if (!sessions.length) {
+      uiNote("no saved sessions for this workspace yet");
+      return;
+    }
+    uiAction(glyph.ring, "sessions", dim(`${sessions.length} recent`));
+    for (const item of sessions) {
+      const mark = item.id === session.id ? accent("*") : dim(" ");
+      console.log(
+        `  ${mark} ${blue(item.id)} ${dim(item.updated.slice(0, 16).replace("T", " "))} ` +
+          `${dim(`${item.turns} turn${item.turns === 1 ? "" : "s"}`)} ${clip(item.title, 70)}`
+      );
+    }
+    uiNote("use /resume <id> or aimode --resume <id>");
+    return;
+  }
+  if (command === "/resume") {
+    if (!arg) {
+      const sessions = await listSessions(session.root, 10);
+      if (!sessions.length) {
+        uiNote("no saved sessions for this workspace yet");
+        return;
+      }
+      for (const item of sessions) {
+        console.log(
+          `  ${dim(glyph.bar)} ${blue(item.id)} ${dim(`${item.turns} turn${item.turns === 1 ? "" : "s"}`)} ${clip(item.title, 60)}`
+        );
+      }
+      uiNote("use /resume <id>");
+      return;
+    }
+    if (session.staged.size) {
+      throw new AimodeError(
+        "Apply or discard the staged changes before resuming another session."
+      );
+    }
+    const info = await session.resumeSession(arg);
+    session.readRecords.clear();
+    session.completed = session.completed.slice(-8);
+    uiSuccess(`resumed ${info.id} with ${info.turns} prior turn${info.turns === 1 ? "" : "s"}`);
+    return;
+  }
+  if (command === "/new") {
+    if (session.staged.size) {
+      throw new AimodeError(
+        "Apply or discard the staged changes before starting a new session."
+      );
+    }
+    const info = await session.startSession();
+    session.readRecords.clear();
+    session.lastApply = null;
+    session.lastPreview = null;
+    uiSuccess(`new session ${info.id}`);
+    return;
+  }
+  if (command === "/reset") {
+    session.attached.clear();
+    session.images.clear();
+    session.completed = [];
+    session.lastApply = null;
+    session.lastPreview = null;
+    await session.startSession();
+    uiSuccess("attachments, undo history, and conversation history cleared");
+    return;
+  }
+  throw new AimodeError(`Unknown command: ${command}. Use /help.`);
+}
+
+async function interactive(session) {
+  printBanner(session);
+  while (true) {
+    let line;
+    console.log(`  ${dim(glyph.top + glyph.rule)} ${accent("you")}`);
+    try {
+      line = await session.io.ask(`  ${dim(glyph.bar)} ${accent(glyph.arrow + " ")}`);
+    } catch {
+      console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
+      break;
+    }
+    console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
+    if (line === null) break;
+    const request = line.trim();
+    if (!request) continue;
+    if (request.startsWith("/")) {
+      try {
+        await handleCommand(session, request);
+      } catch (error) {
+        if (error instanceof ExitRequested) break;
+        uiError(error.message);
+      }
+      continue;
+    }
+    try {
+      await session.beginTurn(request);
+      const result = await runAgent(session, request, session.options);
+      await session.finishTurn(result);
+      if (result.applied) {
+        console.log();
+        uiSuccess(
+          `${result.changes.length} file${result.changes.length === 1 ? "" : "s"} applied ${dim(glyph.dot)} /undo available`
+        );
+      }
+    } catch (error) {
+      await session.recordError(request, error.message);
+      console.error();
+      uiError(error.message);
+    }
+  }
+}
+
+async function oneShot(session, request, options) {
+  printRunHeader(session, request);
+  await session.beginTurn(request);
+  let result;
+  try {
+    result = await runAgent(session, request, options);
+  } catch (error) {
+    await session.recordError(request, error.message);
+    throw error;
+  }
+  await session.finishTurn(result);
+  if (options.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else if (!result.applied && result.dryRun) {
+    console.log();
+    uiNote("nothing was written");
+  }
+}
+
+async function main() {
+  let options;
+  try {
+    options = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    if (process.argv.slice(2).includes("--json")) {
+      console.log(JSON.stringify({ ok: false, error: error.message }, null, 2));
+    } else {
+      uiError(error.message);
+    }
+    process.exitCode = 1;
+    return;
+  }
+  if (options.help) {
+    console.log(usage());
+    return;
+  }
+  if (options.version) {
+    console.log(`aimode ${VERSION}`);
+    return;
+  }
+  if (options.json && !options.request) {
+    uiError("--json requires a request.");
+    process.exitCode = 1;
+    return;
+  }
+  if (!options.request && (!process.stdin.isTTY || !process.stdout.isTTY)) {
+    uiError("no request supplied and stdin is not a terminal.");
+    process.exitCode = 1;
+    return;
+  }
+
+  // In an interactive session, give the agent terminal access by default but
+  // keep an approval prompt before every command. One-shot mode still requires
+  // an explicit --allow-shell / --full-control.
+  if (
+    !options.request &&
+    !options.shellChoice &&
+    options.allowShell === false &&
+    process.env.AIMODE_ALLOW_SHELL !== "0"
+  ) {
+    options.allowShell = true;
+  }
+
+  let root;
+  let workDir;
+  let io = null;
+  try {
+    root = await getRoot(options.root || process.cwd());
+    options.config = await loadConfig(root);
+    if (!options.mode) options.mode = options.config.mode || "ask";
+    workDir = await mkdtemp(join(tmpdir(), "aimode-code-"));
+    process.once("exit", () => {
+      try {
+        rmSync(workDir, { recursive: true, force: true });
+      } catch {}
+    });
+    io = makeIo();
+    const session = new Session(root, options, workDir, io);
+    const resumeTarget = options.resume || (options.continue ? "latest" : "");
+    if (resumeTarget) {
+      const info = await session.resumeSession(resumeTarget);
+      if (!options.json) {
+        uiAction(
+          glyph.ring,
+          "session",
+          `${accent(info.id)} ${dim(`${info.turns} prior turn${info.turns === 1 ? "" : "s"}`)}`
+        );
+      }
+    } else {
+      await session.startSession();
+    }
+    for (const image of options.images) await session.addAttachment(image);
+    if (options.request) await oneShot(session, options.request, options);
+    else {
+      if (!io) throw new AimodeError("Interactive mode needs a terminal.");
+      if (options.json) throw new AimodeError("--json requires a request, not interactive mode.");
+      await interactive(session);
+    }
+  } catch (error) {
+    if (options.json) {
+      const payload = { ok: false, error: error.message };
+      if (error.reason) payload.reason = error.reason;
+      if (error.usageLimit) payload.usageLimit = error.usageLimit;
+      console.log(JSON.stringify(payload, null, 2));
+    } else {
+      uiError(error.message);
+    }
+    process.exitCode = error.exitCode || 1;
+  } finally {
+    io?.close();
+    if (workDir) await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+const isMain =
+  process.argv[1] &&
+  pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+if (isMain) main();
+
+export {
+  applyChanges,
+  undoChanges,
+  isHumanVerificationError,
+  runAgent,
+  interactive,
+  Session,
+  getRoot,
+  buildTree,
+  targetFor,
+  readTargetFor,
+  toolPath,
+  makeDirectory,
+  statPath,
+  moveEntry,
+  trashEntry,
+  globPaths,
+  grepPaths,
+  detectFsExpectation,
+  parseAction,
+  buildPrompt,
+  buildImagePrompt,
+  projectWorkflowInfo,
+  projectWorkflowText,
+  mergeApplyRecords,
+  commandLooksLikeInstall,
+  commandLooksLikeVerification,
+  runShell,
+  redactShellOutput,
+  localAnswer,
+  parseDirectoryChange,
+  setWorkspace,
+  loadConfig,
+  handleLocalRequest,
+  handleCommand
+};

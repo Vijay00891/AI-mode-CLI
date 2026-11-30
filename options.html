@@ -1,0 +1,140 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>AI Mode Bridge options</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body {
+        max-width: 560px;
+        margin: 40px auto;
+        padding: 0 20px 40px;
+        background: #121212;
+        color: #f2f2f7;
+        font: 14px/1.55 system-ui, -apple-system, Segoe UI, sans-serif;
+      }
+      h1 { margin-bottom: 6px; font-size: 20px; }
+      h2 { margin: 0 0 8px; font-size: 15px; }
+      p { margin: 0 0 12px; color: #b8b8bd; }
+      .muted { color: #8e8e93; font-size: 12px; }
+      .card {
+        margin: 20px 0;
+        padding: 16px;
+        border: 1px solid #2c2c2e;
+        border-radius: 10px;
+        background: #1a1a1c;
+      }
+      .badge-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+      .badge {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      .badge--ok { background: #10391f; color: #63e68b; }
+      .badge--warn { background: #3d1d1d; color: #ff8a80; }
+      label { display: block; margin: 16px 0 6px; color: #8e8e93; font-size: 12px; }
+      label.check {
+        display: flex;
+        align-items: flex-start;
+        gap: 9px;
+        margin: 12px 0;
+        color: #f2f2f7;
+        font-size: 13px;
+        line-height: 1.4;
+      }
+      label.check input { margin-top: 3px; }
+      input[type="text"] {
+        width: 100%;
+        padding: 9px 10px;
+        border-radius: 8px;
+        border: 1px solid #2c2c2e;
+        background: #1c1c1e;
+        color: #f2f2f7;
+        font: inherit;
+      }
+      input[type="text"]:focus { outline: 1px solid #0a84ff; }
+      .row { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+      button {
+        padding: 8px 16px;
+        border: 0;
+        border-radius: 8px;
+        background: #0a84ff;
+        color: #fff;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button.secondary { background: #2c2c2e; color: #f2f2f7; }
+      button:disabled { opacity: 0.4; cursor: not-allowed; }
+      .msg { min-height: 20px; margin-top: 12px; color: #63e68b; font-size: 12px; }
+      .msg.error { color: #ff8a80; }
+      .fine { margin: 8px 0 0; color: #8e8e93; font-size: 11px; line-height: 1.45; }
+      code { white-space: nowrap; }
+      .paused { color: #ffd479; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <h1>AI Mode Bridge</h1>
+    <p>Local hub address, profile approval, and the queue pause latch. Settings are stored separately in each Chrome profile.</p>
+
+    <section class="card" aria-labelledby="approval-heading">
+      <h2 id="approval-heading">Dedicated profile</h2>
+      <div class="badge-row">
+        <span id="approval-badge" class="badge badge--warn">not approved</span>
+        <span id="approval-detail" class="muted">The queue is blocked in this profile.</span>
+      </div>
+      <p id="approval-copy">
+        The queue consumer will not fetch jobs until this profile is approved. Open this page inside the dedicated
+        <strong>aimode-profile</strong> window launched by <code>run-chrome.cmd</code>. Do not approve the Chrome profile you
+        use for everyday browsing.
+      </p>
+
+      <div id="approve-box">
+        <label class="check" for="confirm">
+          <input id="confirm" type="checkbox" />
+          <span>This is the dedicated AI Mode profile, not my everyday Chrome profile.</span>
+        </label>
+        <label for="phrase">Type <strong>AIMODE-PROFILE</strong> to confirm</label>
+        <input id="phrase" type="text" spellcheck="false" autocomplete="off" placeholder="AIMODE-PROFILE" />
+        <div class="row">
+          <button id="approve" type="button" disabled>Approve this profile</button>
+        </div>
+        <p class="fine">
+          Approval is local to this Chrome profile. It is not a Google login. Revoke it before using this extension in any
+          profile you browse with normally.
+        </p>
+      </div>
+
+      <div id="approved-box" hidden>
+        <div class="row">
+          <button id="revoke" class="secondary" type="button">Revoke approval</button>
+        </div>
+        <p class="fine">Revoking stops future leases immediately. A capture that is already running may still finish.</p>
+      </div>
+      <div id="approval-msg" class="msg" role="status"></div>
+    </section>
+
+    <section class="card" aria-labelledby="hub-heading">
+      <h2 id="hub-heading">Hub</h2>
+      <p>Local only. The extension will not talk to a remote host.</p>
+      <label for="hub">Hub URL</label>
+      <input id="hub" type="text" spellcheck="false" autocomplete="off" />
+
+      <div class="row">
+        <button id="save" type="button">Save hub</button>
+        <button id="resume" class="secondary" type="button">Resume queue</button>
+      </div>
+      <p id="paused" class="fine"></p>
+      <p class="fine">If a captcha pauses capture, the queue stays paused for 15 minutes. Resume only when you are ready.</p>
+      <div id="hub-msg" class="msg" role="status"></div>
+    </section>
+
+    <script src="options.js"></script>
+  </body>
+</html>

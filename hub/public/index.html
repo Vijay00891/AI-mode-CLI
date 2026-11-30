@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Mode Bridge: chats</title>
+  <meta name="description" content="A local, private chat console for answers captured from Google AI Mode.">
+  <link rel="icon" href="data:,">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif&family=Geist:wght@400;500&family=Geist+Mono:wght@400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <a class="skip" href="#thread">Skip to conversation</a>
+
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="wordmark" href="/">ai mode bridge</a>
+      <p class="status" role="status" aria-live="polite">
+        <span id="connection" class="status__item" data-state="connecting">connecting</span>
+        <span id="queue" class="status__item">0 queued</span>
+      </p>
+    </div>
+  </header>
+
+  <main class="app">
+    <div class="workspace">
+      <aside class="rail" id="rail" aria-labelledby="chats-title">
+        <div class="rail__head">
+          <div class="rail__heading">
+            <h1 class="rail__title" id="chats-title">chats</h1>
+            <span id="count" class="rail__count readout">0</span>
+          </div>
+          <div class="rail__actions">
+            <button id="search-toggle" class="btn btn--quiet btn--small rail__find" type="button" aria-expanded="false" aria-controls="search-wrap">find</button>
+            <button id="new-chat" class="btn btn--quiet btn--small" type="button">new chat</button>
+          </div>
+        </div>
+
+        <div class="rail__search" id="search-wrap">
+          <label class="field-label" for="search">search</label>
+          <input id="search" type="search" autocomplete="off" placeholder="chats, questions and answers">
+        </div>
+
+        <nav id="chat-list" class="rail__list" aria-label="Conversations"></nav>
+        <p id="chat-empty" class="rail__empty" hidden><span id="chat-empty-text"></span> <button id="clear-search" class="linkish" type="button" hidden>clear search</button></p>
+        <p class="rail__foot">Each chat keeps its own context. Files stay local.</p>
+      </aside>
+
+      <section class="chat" aria-labelledby="chat-title">
+        <header class="chat__head">
+          <div class="chat__title-row">
+            <h2 class="chat__title" id="chat-title">ask ai mode</h2>
+            <span class="chat__live" id="chat-live" hidden>live</span>
+          </div>
+          <p class="chat__meta" id="chat-meta">A new chat starts fresh. Earlier chats keep their own context.</p>
+        </header>
+
+        <div class="thread" id="thread" tabindex="-1" aria-label="Conversation">
+          <div class="thread__inner" id="thread-inner"></div>
+        </div>
+
+        <form id="f" class="composer" aria-labelledby="chat-title">
+          <div class="composer__inner">
+            <div id="attachments" class="attachments" aria-label="Attached files" hidden></div>
+            <label class="field-label" for="q">message</label>
+            <div class="composer__line">
+              <input id="q" type="text" autocomplete="off" placeholder="what should ai mode answer?" required>
+              <div class="composer__buttons">
+                <button id="attach" class="btn btn--quiet" type="button" aria-describedby="attach-hint">attach</button>
+                <button id="go" class="btn btn--primary">send</button>
+              </div>
+              <input id="files" type="file" multiple hidden accept=".txt,.md,.markdown,.csv,.tsv,.json,.html,.htm,.css,.js,.mjs,.cjs,.ts,.tsx,.jsx,.py,.rb,.go,.rs,.java,.kt,.c,.cc,.cpp,.h,.hpp,.cs,.php,.sh,.ps1,.bat,.cmd,.xml,.yml,.yaml,.toml,.ini,.cfg,.log,.sql,.tex,.pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.webp,.gif,.bmp,.avif,.heic,.heif,.tif,.tiff">
+            </div>
+            <div class="composer__foot">
+              <label class="check" title="Ask Google AI Mode to use its Pro mode for this turn."><input id="pro" type="checkbox"> pro</label>
+              <p id="attach-hint" class="composer__hint">text, image, pdf, word, excel or powerpoint · max 8 mb each</p>
+              <p id="form-note" class="composer__note" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <p id="live" class="visually-hidden" role="status" aria-live="polite"></p>
+
+  <noscript>
+    <p class="noscript">This console reads the local hub with JavaScript. Without it, the API is still at <code>/chats</code>.</p>
+  </noscript>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "name": "aimode-bridge-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local queue + storage for the AI Mode Bridge extension",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

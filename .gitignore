@@ -1,0 +1,29 @@
+# Runtime state and captured data
+data/
+backups/
+.hallmark/
+.aimode/
+
+# Logs
+*.log
+*.out
+*.err
+
+# Python and Node caches
+__pycache__/
+*.py[cod]
+node_modules/
+
+# Local environment and editor files
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3

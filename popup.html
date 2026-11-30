@@ -1,0 +1,161 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>AI Mode Bridge</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #121212;
+        --card: #1c1c1e;
+        --line: #2c2c2e;
+        --text: #f2f2f7;
+        --muted: #8e8e93;
+        --accent: #0a84ff;
+      }
+      * { box-sizing: border-box; }
+      body {
+        width: 360px;
+        margin: 0;
+        padding: 14px;
+        background: var(--bg);
+        color: var(--text);
+        font: 13px/1.45 system-ui, -apple-system, Segoe UI, sans-serif;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      header strong { font-size: 14px; }
+      #dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #3a3a3c;
+        margin-left: auto;
+      }
+      #dot.busy { background: #ff9f0a; }
+      #dot.paused { background: #ff453a; }
+      #dot.guard { background: #ff453a; }
+      #dot.ok { background: #30d158; }
+      #guard {
+        display: none;
+        margin: 0 0 10px;
+        padding: 9px 10px;
+        border: 1px solid #5a2a2a;
+        border-radius: 9px;
+        background: #2a1515;
+        color: #ffb4ab;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+      #guard.show { display: block; }
+      #guard a {
+        color: #ffd479;
+        text-decoration: underline;
+        text-underline-offset: 0.16em;
+        cursor: pointer;
+      }
+      textarea {
+        width: 100%;
+        resize: vertical;
+        min-height: 62px;
+        padding: 9px 10px;
+        border-radius: 9px;
+        border: 1px solid var(--line);
+        background: var(--card);
+        color: var(--text);
+        font: inherit;
+      }
+      textarea:focus { outline: 1px solid var(--accent); }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 8px 0;
+      }
+      .row label {
+        color: var(--muted);
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+      button {
+        margin-left: auto;
+        padding: 7px 16px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--accent);
+        color: #fff;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:disabled { opacity: 0.45; cursor: default; }
+      #status { color: var(--muted); font-size: 12px; min-height: 16px; }
+      h4 {
+        margin: 14px 0 6px;
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+      .item {
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        padding: 8px 10px;
+        margin-bottom: 8px;
+      }
+      .item .q { font-weight: 600; margin-bottom: 3px; }
+      .item .a {
+        color: #d1d1d6;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        white-space: pre-wrap;
+      }
+      .item .meta {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .item .meta button {
+        margin-left: auto;
+        padding: 3px 9px;
+        font-size: 11px;
+        background: #2c2c2e;
+        color: var(--text);
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>AI Mode Bridge</strong>
+      <span id="dot"></span>
+    </header>
+
+    <div id="guard" role="alert">
+      This Chrome profile is not approved. The queue will not run here.
+      <a id="open-options" href="#">Open options</a>.
+    </div>
+
+    <textarea id="q" placeholder="Ask AI Mode..."></textarea>
+    <div class="row">
+      <label><input type="checkbox" id="pro" /> Pro</label>
+      <button id="go" disabled>Ask</button>
+    </div>
+    <div id="status">idle</div>
+
+    <h4>Recent</h4>
+    <div id="list"></div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
