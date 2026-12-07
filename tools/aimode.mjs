@@ -2901,9 +2901,26 @@ function repairBrokenTokenWraps(content) {
   );
 }
 
+// `import ... from 'react ';` is valid JavaScript but Rollup tries to resolve a
+// module literally named "react " and fails. A trailing space in an import
+// specifier is always a transport/model artifact, so trim it on import lines.
+function repairModuleSpecifierSpaces(content) {
+  return String(content)
+    .split("\n")
+    .map((line) => {
+      if (!/^\s*(?:import\b|export\b|\}\s*from\b)/.test(line)) return line;
+      return line.replace(/(\bfrom\s*['"])([^'"\n]+?)(['"])/g, (_, before, specifier, quote) => {
+        return `${before}${specifier.trim()}${quote}`;
+      });
+    })
+    .join("\n");
+}
+
 function normalizeJsxArtifacts(path, content) {
   if (!/\.[cm]?[jt]sx?$/i.test(String(path || ""))) return content;
-  return repairBrokenTokenWraps(repairJsxCommentAsterisks(content));
+  return repairModuleSpecifierSpaces(
+    repairBrokenTokenWraps(repairJsxCommentAsterisks(content))
+  );
 }
 
 function normalizeCssArtifacts(content) {
@@ -9389,6 +9406,7 @@ export {
   decodeTransportContent,
   repairJsxCommentAsterisks,
   repairBrokenTokenWraps,
+  repairModuleSpecifierSpaces,
   jsxCommentTransportIssues,
   jsxSyntaxIssues,
   normalizeWriteContent,

@@ -13,6 +13,7 @@ import {
   decodeTransportContent,
   repairJsxCommentAsterisks,
   repairBrokenTokenWraps,
+  repairModuleSpecifierSpaces,
   jsxCommentTransportIssues,
   jsxSyntaxIssues,
   normalizeWriteContent,
@@ -100,6 +101,21 @@ test("stripped JSX comment asterisks are repaired", () => {
   assert.equal(
     normalizeWriteContent("notes.txt", "{/ keep text /}"),
     "{/ keep text /}"
+  );
+});
+
+test("trailing spaces in import specifiers are repaired", () => {
+  assert.equal(
+    normalizeWriteContent("src/App.jsx", "import React from 'react ';"),
+    "import React from 'react';"
+  );
+  assert.equal(
+    normalizeWriteContent("src/App.jsx", "} from 'lucide-react ';"),
+    "} from 'lucide-react';"
+  );
+  assert.equal(
+    repairModuleSpecifierSpaces('const s = "from \'react \'";'),
+    'const s = "from \'react \'";'
   );
 });
 
