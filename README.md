@@ -53,7 +53,44 @@ everyday browsing.
 The hub is bound to `127.0.0.1`. It is a personal local tool, not a multi-user
 service and not hardened for exposure to a network.
 
-## Install
+## Install the coding CLI from npm
+
+The interactive coding CLI is published as `aimode-cli`, so you can use it
+without cloning this repository.
+
+```bash
+npm install -g aimode-cli
+aimode-chrome
+aimode
+```
+
+`aimode-chrome` starts Google Chrome with the dedicated
+`%USERPROFILE%\aimode-profile` profile and CDP port `9333`. On the first run:
+
+1. Sign in to the **separate Google account** used for AI Mode in that window.
+2. Open `https://www.google.com` and complete any consent/captcha check.
+3. Leave that Chrome window running, then start `aimode`.
+
+The CLI does not use your everyday Chrome profile. It also does not need the
+optional hub/extension capture UI. Install the hub only if you want the browser
+chat workspace described below.
+
+CLI basics:
+
+- Type `/` to open the command menu (`/compact`, `/new`, `/mode`, `/skills`,
+  `/mcp`, and others). Type to filter, use Up/Down to choose, and `Tab` to
+  complete.
+- Press `Esc` once to clear the current line and arm exit. Press `Esc` again
+  within 1.5 seconds to leave. `Ctrl+C` also exits from a prompt.
+- New or empty project requests start with a mandatory discovery and planning
+  phase: inspect the workspace, choose a stack, identify dependencies and the
+  install command, record a plan, then scaffold, implement, apply, build/test,
+  and repair.
+
+Environment overrides: `AIMODE_CHROME` (Chrome executable),
+`AIMODE_PROFILE_DIR`, `AIMODE_CDP_PORT`, and `AIMODE_CDP`.
+
+## Install the hub and capture UI
 
 ### 1. Hub
 
@@ -480,8 +517,17 @@ Because staged files are not visible to shell commands, `apply` is the checkpoin
 that writes them to disk (with the same diff, confirmation, and backups as a
 normal finish) so the agent can install dependencies, build, and test. If a
 command fails, its real stdout/stderr and exit code are fed back; the agent is
-expected to fix the root cause, apply again, and rerun. `/undo` after one or more
-applies restores the whole run: it keeps the first backup and the latest applied
+expected to fix the root cause, apply again, and rerun.
+
+For a new or empty project, the CLI adds a hard setup gate before any write,
+scaffold, install, or apply. The agent must first inspect the workspace, identify
+the runtime and dependencies, and record a plan that includes discovery,
+architecture, the install command, implementation order, and build/test
+verification. Only then can it create files. This mirrors OpenCode's plan-first
+workflow: gather context, make the plan reviewable, then switch to
+implementation.
+
+`/undo` after one or more applies restores the whole run: it keeps the first backup and the latest applied
 bytes. When a `package.json`
 change leaves a build/test script and shell is enabled, `done` is blocked until
 the agent applies the files and records a successful verification (up to two

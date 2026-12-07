@@ -25,7 +25,7 @@
 // context, so later questions do not upload the image again. Creating that
 // context still requires one real browser upload; browser-ask.mjs owns that step.
 //
-// This script needs the dedicated Chrome on 9333 (run-chrome.cmd). It does not
+// This script needs the dedicated Chrome on 9333 (aimode-chrome or run-chrome.cmd). It does not
 // use the answer-capture tab or chrome.debugger; it may briefly open one
 // background tab to refresh tokens when the HTTP page lacks them.
 
@@ -696,7 +696,7 @@ async function getProfileCookies() {
     version = await (await fetch(`${CDP}/json/version`)).json();
   } catch {
     fail(`Dedicated Chrome is not reachable at ${CDP}.`, {
-      hint: "Start it with run-chrome.cmd, then retry."
+      hint: "Start it with aimode-chrome (installed by aimode-cli), or run-chrome.cmd from a source clone, then retry."
     });
   }
 
@@ -780,7 +780,7 @@ async function getProfileCookies() {
   );
   if (!profileDir || basename(profileDir).toLowerCase() !== "aimode-profile") {
     fail("Refusing to use this Chrome: it is not running the dedicated aimode-profile.", {
-      hint: "Close it and start run-chrome.cmd. The direct client must never read everyday-profile cookies."
+      hint: "Close it and start aimode-chrome (or run-chrome.cmd from a source clone). The direct client must never read everyday-profile cookies."
     });
   }
 
@@ -874,7 +874,7 @@ async function getTokensFromBrowser(searchUrl, required) {
   } catch {
     return {
       error: `Dedicated Chrome is not reachable at ${CDP}.`,
-      hint: "Start it with run-chrome.cmd, then retry."
+      hint: "Start it with aimode-chrome (installed by aimode-cli), or run-chrome.cmd from a source clone, then retry."
     };
   }
   if (!version.webSocketDebuggerUrl) {

@@ -77,7 +77,7 @@ Options:
   --version            Show the version
 
 The dedicated Chrome must be running with --remote-debugging-port=9333
-(run-chrome.cmd). The first use of an image performs the real browser upload
+(aimode-chrome or run-chrome.cmd). The first use of an image performs the real browser upload
 and first answer; later prompts reuse its vsrid/gsessionid through direct-ask.mjs
 as `/async/folwr` follow-ups. Stale context is discarded and re-uploaded
 automatically.`;
@@ -727,7 +727,7 @@ async function main() {
     } catch {
       throw new Error(
         `Dedicated Chrome is not reachable at ${CDP}.`,
-        "Start it with run-chrome.cmd, then retry."
+        "Start it with aimode-chrome (installed by aimode-cli), or run-chrome.cmd from a source clone, then retry."
       );
     }
     if (!version.webSocketDebuggerUrl) throw new Error("Chrome did not expose a browser CDP WebSocket.");

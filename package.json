@@ -1,0 +1,49 @@
+{
+  "name": "aimode-cli",
+  "version": "0.11.0",
+  "description": "Local coding CLI backed by Google AI Mode, with MCP tools, skills, permission modes, and safe file edits.",
+  "type": "module",
+  "bin": {
+    "aimode": "tools/aimode.mjs",
+    "aimode-chrome": "tools/launch-chrome.mjs"
+  },
+  "files": [
+    "tools/aimode.mjs",
+    "tools/direct-ask.mjs",
+    "tools/browser-ask.mjs",
+    "tools/launch-chrome.mjs",
+    "tools/probe.mjs",
+    "tools/edit-ask.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node tools/aimode.mjs",
+    "check": "node --check tools/aimode.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "ai",
+    "ai-mode",
+    "cli",
+    "coding-agent",
+    "google",
+    "mcp",
+    "skills"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Vijay00891/AI-mode-CLI.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Vijay00891/AI-mode-CLI/issues"
+  },
+  "homepage": "https://github.com/Vijay00891/AI-mode-CLI#readme",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
+}
