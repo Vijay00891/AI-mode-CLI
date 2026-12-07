@@ -441,9 +441,10 @@ fence must be wider than any backtick run in the original file, so a Markdown
 file containing ` ``` ` cannot be truncated at its own fence. Diff-shaped
 answers (including a bare unified diff in a plain fence) are rejected, and
 JavaScript/JSON is syntax-checked before writing. The `aimode` agent
-additionally parses `.jsx`, `.tsx`, and `.ts` with Babel before apply. Use
-`--no-check` only for JSONC or other syntax these parsers cannot handle. The
-tool never executes the returned code.
+additionally parses `.jsx`, `.tsx`, and `.ts` with Babel before apply. Python
+and Java files are left to the project's own compiler or test command after
+apply. Use `--no-check` only for JSONC or other syntax these parsers cannot
+handle. The tool never executes the returned code.
 
 Writes are conservative: the file is read as bytes, the answer is rejected if
 the file changed while AI Mode was working, and the same byte-for-byte check
@@ -523,6 +524,21 @@ normal finish) so the agent can install dependencies, build, and test. If a
 command fails, its real stdout/stderr and exit code are fed back; the agent is
 expected to fix the root cause, apply again, and rerun.
 
+The agent is polyglot, not MERN/MEAN-only. It detects the project from its
+manifests and uses that stack's own tooling:
+
+| Stack | Manifests | Install | Verify |
+| --- | --- | --- | --- |
+| Node.js | `package.json`, lockfiles | `npm`/`pnpm`/`yarn`/`bun install` | `npm run build`, `npm test`, etc. |
+| Python | `pyproject.toml`, `requirements.txt`, `Pipfile`, `manage.py` | `python -m pip`, `poetry`, `uv`, or `pipenv` | `pytest`, `python manage.py test/check`, `tox`, or `nox` |
+| Java | `pom.xml`, `build.gradle(.kts)` | Maven or Gradle wrapper | `mvn test`, `gradlew test`, etc. |
+
+Framework detection includes Django, Flask, FastAPI, Spring Boot, Quarkus, and
+Micronaut, plus the usual Node frameworks. The prompt explicitly tells the
+model never to run npm in a Python or Java project. JavaScript/TypeScript/JSX
+and JSON are syntax-checked before apply; Python and Java are verified by their
+own compiler or test command after apply.
+
 For a new or empty project, the CLI adds a hard setup gate before any write,
 scaffold, install, or apply. The agent must first inspect the workspace, identify
 the runtime and dependencies, and record a plan that includes discovery,
@@ -532,10 +548,11 @@ workflow: gather context, make the plan reviewable, then switch to
 implementation.
 
 `/undo` after one or more applies restores the whole run: it keeps the first backup and the latest applied
-bytes. When a `package.json`
-change leaves a build/test script and shell is enabled, `done` is blocked until
-the agent applies the files and records a successful verification (up to two
-repair prompts; then it finishes with a warning if verification still fails).
+bytes. When a dependency manifest change (`package.json`, `requirements.txt`,
+`pyproject.toml`, `pom.xml`, `build.gradle`, and their lockfiles) leaves a
+build/test command and shell is enabled, `done` is blocked until the agent
+applies the files and records a successful verification (up to two repair
+prompts; then it finishes with a warning if verification still fails).
 
 The model never gets a filesystem handle. It requests reads/lists, stages writes
 or edits, and requests typed `mkdir`/`move`/`trash` actions. Staged writes and

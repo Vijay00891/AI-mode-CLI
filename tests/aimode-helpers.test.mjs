@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -25,7 +25,13 @@ import {
   parseAction,
   normalizePermissionMode,
   shellLooksCritical,
-  imagePlaceholderIssues
+  imagePlaceholderIssues,
+  projectWorkflowInfo,
+  projectWorkflowText,
+  projectVerifyText,
+  isDependencyManifest,
+  commandLooksLikeInstall,
+  commandLooksLikeVerification
 } from "../tools/aimode.mjs";
 
 test("slash menu opens on / and includes compact, new, and image", () => {
@@ -399,6 +405,74 @@ test("new project detection distinguishes setup from edits", async () => {
       await requestNeedsProjectPlan(root, { hasPackage: true }, "add a button to the login form"),
       false
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("existing Python or Java code does not trigger the new-project plan gate", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aimode-existing-"));
+  try {
+    await writeFile(join(root, "app.py"), "print('hello')\n", "utf8");
+    assert.equal(
+      await requestNeedsProjectPlan(root, { hasManifest: false }, "add a login page to this Python app"),
+      false
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Python projects get pip, Django, and pytest commands instead of npm", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aimode-python-"));
+  try {
+    await writeFile(join(root, "requirements.txt"), "Django==5.0\npytest\n", "utf8");
+    await writeFile(join(root, "manage.py"), "#!/usr/bin/env python\n", "utf8");
+    await mkdir(join(root, "tests"), { recursive: true });
+
+    const info = await projectWorkflowInfo(root, new Map());
+    const python = info.stacks.find((stack) => stack.id === "python");
+    assert.ok(python, "expected a Python stack");
+    assert.equal(python.framework, "Django");
+    assert.match(python.install, /python -m pip install -r requirements\.txt/);
+    assert.match(python.verify, /python manage\.py test/);
+    assert.equal(info.hasManifest, true);
+    assert.equal(info.hasPackage, false);
+    assert.match(projectWorkflowText(info), /Detected project stacks:/);
+    assert.match(projectWorkflowText(info), /Python \/ Django/);
+    assert.ok(isDependencyManifest("requirements.txt"));
+    assert.ok(isDependencyManifest("pyproject.toml"));
+    assert.ok(commandLooksLikeInstall("python -m pip install -r requirements.txt"));
+    assert.ok(commandLooksLikeVerification("python manage.py test", info));
+    assert.ok(commandLooksLikeVerification("python -m pytest -q", info));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Java projects get Maven or Gradle commands instead of npm", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aimode-java-"));
+  try {
+    await writeFile(
+      join(root, "pom.xml"),
+      "<project><dependency>spring-boot-starter-web</dependency></project>",
+      "utf8"
+    );
+    await mkdir(join(root, "src", "test", "java"), { recursive: true });
+
+    const info = await projectWorkflowInfo(root, new Map());
+    const java = info.stacks.find((stack) => stack.id === "java");
+    assert.ok(java, "expected a Java stack");
+    assert.equal(java.framework, "Spring Boot");
+    assert.match(java.install, /mvn .*compile/);
+    assert.match(java.verify, /mvn .*test/);
+    assert.equal(info.hasManifest, true);
+    assert.match(projectWorkflowText(info), /Java \/ Spring Boot/);
+    assert.ok(isDependencyManifest("pom.xml"));
+    assert.ok(isDependencyManifest("build.gradle"));
+    assert.ok(commandLooksLikeInstall("mvn -q -DskipTests compile"));
+    assert.ok(commandLooksLikeVerification("mvn -q test", info));
+    assert.ok(commandLooksLikeVerification("gradlew.bat test", info));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
