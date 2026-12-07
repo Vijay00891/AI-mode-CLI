@@ -188,6 +188,15 @@ function fail(error, extra = {}) {
 
 const RETRY_WAITS_MS = [4000, 10000, 25000];
 
+function fetchFailureDetail(error) {
+  const parts = [String(error?.message || error || "fetch failed")];
+  const code = error?.cause?.code || error?.code;
+  const cause = error?.cause?.message;
+  if (code) parts.push(`[${code}]`);
+  if (cause && cause !== error?.message) parts.push(`(${cause})`);
+  return parts.join(" ");
+}
+
 function retryAfterMs(response) {
   const raw = response.headers.get("retry-after");
   if (!raw) return 0;
@@ -217,7 +226,7 @@ async function fetchWithRetry(url, init, label) {
       const wait = RETRY_WAITS_MS[attempt];
       process.stderr.write(
         `  ${label}: network error, retrying in ${Math.round(wait / 1000)}s ` +
-          `(${attempt + 1}/${RETRY_WAITS_MS.length})...\n`
+          `(${attempt + 1}/${RETRY_WAITS_MS.length}; ${fetchFailureDetail(error)})...\n`
       );
       await sleep(wait);
       continue;
@@ -1051,7 +1060,12 @@ async function main() {
     );
     searchHtml = await searchResponse.text();
   } catch (error) {
-    fail(`Search-page request failed: ${error.message}`);
+    fail(`Search-page request failed: ${fetchFailureDetail(error)}`, {
+      hint:
+        "The request did not reach Google AI Mode. Open the dedicated Chrome window, " +
+        "go to https://www.google.com, sign in, and clear any consent or identity check. " +
+        "If Google loads normally there, check VPN/proxy/DNS/TLS for the terminal, then retry with aimode-chrome."
+    });
   }
 
   if (searchResponse.status === 200 && /\/sorry\//.test(searchResponse.url)) {
