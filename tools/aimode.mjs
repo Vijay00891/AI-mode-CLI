@@ -4762,6 +4762,22 @@ async function validateSyntax(staged, workDir, noCheck) {
 // only Vite caught it later, which made the repair loop slow and noisy. Babel
 // gives us the same line/column error before apply, so the agent gets a precise
 // fix instruction instead of a build failure.
+function imagePlaceholderIssues(rel, text) {
+  const source = String(text || "");
+  const pattern =
+    /(?:src\s*=\s*["']|image\s*:\s*["']|url\(\s*["']?)((?:https?:\/\/)?(?:www\.)?(?:unsplash\.com|pexels\.com))(?=["')\s]|$)/gi;
+  const issues = [];
+  for (const match of source.matchAll(pattern)) {
+    const line = source.slice(0, match.index).split(/\r?\n/).length;
+    issues.push(
+      `${rel}:${line}: image source "${match[1]}" is a host placeholder, not an image URL. ` +
+        "Use a real local asset under public/ or the project's static folder, or a direct image file URL."
+    );
+    if (issues.length >= 4) break;
+  }
+  return issues;
+}
+
 function jsxSyntaxIssues(rel, text, ext) {
   const extension = String(ext || "").toLowerCase();
   if (![".jsx", ".tsx", ".ts"].includes(extension)) return [];
@@ -5129,6 +5145,9 @@ async function validateStaged(staged, workDir, noCheck, root = workDir) {
   let hasTransportIssue = false;
   for (const change of staged.values()) {
     const ext = extname(change.rel).toLowerCase();
+    for (const issue of imagePlaceholderIssues(change.rel, change.newText)) {
+      issues.push(issue);
+    }
     if ([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"].includes(ext)) {
       const templateIssues = templateExpressionIssues(change.rel, change.newText);
       if (templateIssues.length) {
@@ -9520,6 +9539,7 @@ export {
   repairJsxCommentAsterisks,
   repairBrokenTokenWraps,
   repairModuleSpecifierSpaces,
+  imagePlaceholderIssues,
   jsxCommentTransportIssues,
   jsxSyntaxIssues,
   normalizeWriteContent,

@@ -24,7 +24,8 @@ import {
   buildImagePrompt,
   parseAction,
   normalizePermissionMode,
-  shellLooksCritical
+  shellLooksCritical,
+  imagePlaceholderIssues
 } from "../tools/aimode.mjs";
 
 test("slash menu opens on / and includes compact, new, and image", () => {
@@ -35,6 +36,27 @@ test("slash menu opens on / and includes compact, new, and image", () => {
   assert.ok(names.includes("/image"));
   assert.ok(names.slice(0, 7).includes("/help"));
   assert.equal(SLASH_COMMANDS[0].command, "/help");
+});
+
+test("host-only image placeholders are rejected before apply", () => {
+  const issues = imagePlaceholderIssues(
+    "src/App.jsx",
+    "const elixir = { image: 'unsplash.com' };\n<img src=\"unsplash.com\" />"
+  );
+  assert.equal(issues.length, 2);
+  assert.match(issues[0], /src\/App\.jsx:1/);
+  assert.match(issues[0], /host placeholder/);
+  assert.deepEqual(
+    imagePlaceholderIssues("src/App.jsx", '<img src="/images/hero.jpg" />'),
+    []
+  );
+  assert.deepEqual(
+    imagePlaceholderIssues(
+      "src/App.jsx",
+      '<img src="https://images.unsplash.com/photo-123?w=800" />'
+    ),
+    []
+  );
 });
 
 test("permission mode names map to user-facing manual, semi-automatic, and automatic", () => {
