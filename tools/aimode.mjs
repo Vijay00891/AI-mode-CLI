@@ -4469,6 +4469,19 @@ function commandLooksLikeVerification(command, info) {
   const text = String(command || "");
   if (info?.verify && text.includes(info.verify)) return true;
   if ((info?.verifyCommands || []).some((verify) => text.includes(verify))) return true;
+  // Dependency installs and compile-only commands are not verification. Without
+  // this guard, `pip install pytest` or `mvn -DskipTests compile` would set the
+  // verification gate to passed and let the agent finish without running tests.
+  const installOnly =
+    (/\b(?:npm|pnpm|yarn|bun|pip|pip3|poetry|uv|pipenv)\b[^\n]*\b(?:install|add|sync|lock)\b/i.test(
+      text
+    ) &&
+      !/\b(?:test|build|run)\b/i.test(text)) ||
+    (/\b(?:mvn|mvnw(?:\.cmd)?|\.\/mvnw|gradle|gradlew(?:\.bat)?|\.\/gradlew)\b[^\n]*\b(?:compile|classes|dependencies|dependency:)\b/i.test(
+      text
+    ) &&
+      !/\btest\b/i.test(text));
+  if (installOnly) return false;
   return (
     /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|test|lint|typecheck|check)\b/i.test(text) ||
     /\b(?:vite|next|tsc|webpack|rollup|esbuild)\b[^\n]*\b(?:build|check)\b/i.test(text) ||

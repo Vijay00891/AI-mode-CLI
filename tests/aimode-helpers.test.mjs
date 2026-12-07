@@ -443,6 +443,7 @@ test("Python projects get pip, Django, and pytest commands instead of npm", asyn
     assert.ok(isDependencyManifest("requirements.txt"));
     assert.ok(isDependencyManifest("pyproject.toml"));
     assert.ok(commandLooksLikeInstall("python -m pip install -r requirements.txt"));
+    assert.equal(commandLooksLikeVerification("python -m pip install pytest", info), false);
     assert.ok(commandLooksLikeVerification("python manage.py test", info));
     assert.ok(commandLooksLikeVerification("python -m pytest -q", info));
   } finally {
@@ -471,6 +472,7 @@ test("Java projects get Maven or Gradle commands instead of npm", async () => {
     assert.ok(isDependencyManifest("pom.xml"));
     assert.ok(isDependencyManifest("build.gradle"));
     assert.ok(commandLooksLikeInstall("mvn -q -DskipTests compile"));
+    assert.equal(commandLooksLikeVerification("mvn -q -DskipTests compile", info), false);
     assert.ok(commandLooksLikeVerification("mvn -q test", info));
     assert.ok(commandLooksLikeVerification("gradlew.bat test", info));
   } finally {
