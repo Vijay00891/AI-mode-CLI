@@ -4836,17 +4836,80 @@ function jsxCommentTransportIssues(rel, text) {
   return issues;
 }
 
+// JSX text may legitimately contain a literal dollar sign before an
+// expression container, for example `<span>${elixir.price}</span>`. Babel
+// reports those positions as JSXText nodes; collect their ranges so the
+// transport check below does not mistake valid JSX for a stripped template
+// literal. errorRecovery keeps the AST usable even when the file has another
+// syntax error.
+function jsxTextRanges(rel, text) {
+  const extension = extname(rel).toLowerCase();
+  if (![".jsx", ".tsx"].includes(extension)) return [];
+  const source = String(text).replace(/^\uFEFF/, "");
+  const plugins = extension === ".tsx" ? ["jsx", "typescript"] : ["jsx"];
+  let ast;
+  try {
+    ast = parseJavaScriptWithBabel(source, {
+      sourceType: "unambiguous",
+      plugins,
+      allowReturnOutsideFunction: true,
+      allowAwaitOutsideFunction: true,
+      errorRecovery: true
+    });
+  } catch {
+    return [];
+  }
+  const ranges = [];
+  const seen = new Set();
+  const visit = (node) => {
+    if (!node || typeof node !== "object" || seen.has(node)) return;
+    seen.add(node);
+    if (
+      node.type === "JSXText" &&
+      typeof node.start === "number" &&
+      typeof node.end === "number"
+    ) {
+      ranges.push([node.start, node.end]);
+      return;
+    }
+    for (const key of Object.keys(node)) {
+      if (
+        key === "loc" ||
+        key === "start" ||
+        key === "end" ||
+        key === "range" ||
+        key === "leadingComments" ||
+        key === "trailingComments" ||
+        key === "innerComments"
+      ) {
+        continue;
+      }
+      const child = node[key];
+      if (Array.isArray(child)) child.forEach(visit);
+      else if (child && typeof child === "object" && typeof child.type === "string") {
+        visit(child);
+      }
+    }
+  };
+  visit(ast.program || ast);
+  return ranges;
+}
+
 // AI Mode treats backticks as Markdown delimiters and can remove them from a
 // JSON reply. The result is syntactically broken JavaScript such as
 // `message: Hello ${name}`. Detect interpolation outside a string/template so
 // the agent gets a precise error before the build (or after a failed build).
 function templateExpressionIssues(rel, text) {
   const issues = [];
+  const jsxRanges = jsxTextRanges(rel, text);
+  const isJsxText = (offset) =>
+    jsxRanges.some(([start, end]) => offset >= start && offset < end);
   let inTemplate = false;
   let inSingle = false;
   let inDouble = false;
   let inBlockComment = false;
   const lines = String(text).split("\n");
+  let lineStart = 0;
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex];
     inSingle = false;
@@ -4894,6 +4957,7 @@ function templateExpressionIssues(rel, text) {
         continue;
       }
       if (char === "$" && line[index + 1] === "{") {
+        if (isJsxText(lineStart + index)) continue;
         issues.push(
           `${rel}:${lineIndex + 1}: template expression \${...} is outside a string or template literal. ` +
             "AI Mode may have removed the surrounding backticks; encode each backtick as \\u0060 in content."
@@ -4901,6 +4965,7 @@ function templateExpressionIssues(rel, text) {
         break;
       }
     }
+    lineStart += line.length + 1;
   }
   return issues;
 }

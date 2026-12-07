@@ -133,6 +133,39 @@ test("template expressions outside strings are detected", () => {
   assert.match(issues[0], /backtick/);
 });
 
+test("literal dollar signs in JSX text are not treated as stripped templates", () => {
+  assert.deepEqual(
+    templateExpressionIssues(
+      "src/App.jsx",
+      "export default function App() {\n  return <span>${elixir.price}</span>;\n}"
+    ),
+    []
+  );
+  assert.deepEqual(
+    templateExpressionIssues(
+      "src/App.jsx",
+      "export default function App() {\n  return (\n    <span>\n      ${elixir.price}\n    </span>\n  );\n}"
+    ),
+    []
+  );
+  assert.deepEqual(
+    templateExpressionIssues(
+      "src/App.jsx",
+      "const x = <div className={`group ${active ? 'on' : 'off'}`} />;"
+    ),
+    []
+  );
+});
+
+test("stripped template backticks in JSX attributes are still reported", () => {
+  const issues = templateExpressionIssues(
+    "src/App.jsx",
+    "const x = <div className={group ${active ? 'on' : 'off'}} />;"
+  );
+  assert.equal(issues.length, 1);
+  assert.match(issues[0], /backtick/);
+});
+
 test("transport content decodes protected backticks", () => {
   assert.equal(decodeTransportContent("\\u0060Hello\\u0060"), "`Hello`");
   assert.equal(decodeTransportContent("\\u003cdiv\\u003e"), "<div>");
