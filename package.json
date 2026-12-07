@@ -45,5 +45,8 @@
   "license": "MIT",
   "publishConfig": {
     "access": "public"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.29.17"
   }
 }

@@ -64,6 +64,9 @@ aimode-chrome
 aimode
 ```
 
+If you run the CLI from a source checkout, run `npm install` first so the JSX
+parser dependency is available.
+
 `aimode-chrome` starts Google Chrome with the dedicated
 `%USERPROFILE%\aimode-profile` profile and CDP port `9333`. On the first run:
 
@@ -437,9 +440,10 @@ complete fenced block; an unrelated decoy block is not silently chosen. The
 fence must be wider than any backtick run in the original file, so a Markdown
 file containing ` ``` ` cannot be truncated at its own fence. Diff-shaped
 answers (including a bare unified diff in a plain fence) are rejected, and
-JavaScript/JSON is syntax-checked before writing. Use `--no-check` for JSX,
-JSONC, or other syntax Node cannot parse. The tool never executes the returned
-code.
+JavaScript/JSON is syntax-checked before writing. The `aimode` agent
+additionally parses `.jsx`, `.tsx`, and `.ts` with Babel before apply. Use
+`--no-check` only for JSONC or other syntax these parsers cannot handle. The
+tool never executes the returned code.
 
 Writes are conservative: the file is read as bytes, the answer is rejected if
 the file changed while AI Mode was working, and the same byte-for-byte check
@@ -901,9 +905,9 @@ Safety properties:
   `edit.old` must be non-empty, match exactly once unless `replaceAll: true`, and
   still match the current file. Edits are not opaque model-supplied patches:
   they are search/replace spans, and the CLI rejects a missing or ambiguous
-  match. JavaScript/JSON syntax, HTML tag balance, linked CSS/JS files, and CSS
-  brace balance are checked on the resulting file before apply (`--no-check`
-  skips this, for example for JSX).
+  match. JavaScript/JSX/TSX/JSON syntax, HTML tag balance, linked CSS/JS files,
+  and CSS brace balance are checked on the resulting file before apply
+  (`--no-check` skips this for unusual syntax).
 - Each modified file gets a `<file>.bak-YYYYMMDD-HHMMSS` backup before apply;
   newly created files are tracked so undo can remove them. The set is applied
   with temporary files, byte-for-byte rechecks, read-back verification, and
@@ -1074,7 +1078,8 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `aimode` shows only the start of a very large file | complete writes and reads are unlimited by default, but one prompt is not: the beginning is shown with a warning, and a line-range read replaces it in context. Use a targeted `edit` for a localized change; add `--max-file-chars` only if you want your own size guard |
 | `aimode` replies “no response available for this search” | Google returned its soft failure instead of an action; `aimode` retries the same step once. If it repeats, refresh `https://www.google.com` in the dedicated Chrome window and rerun |
 | `aimode` is asked what model it uses | answered locally, with no Google call: it sends prompts to Google AI Mode (add `--pro` for Pro) and does not run a local model |
-| `aimode` staged files still fail validation | the agent retried three times; fix the reported line, tag, or CSS block, or use `--no-check` for JSX/JSONC. Nothing was applied |
+| `aimode` staged files still fail validation | the agent retried three times; fix the reported line, tag, or CSS block, or use `--no-check` for JSONC/unusual syntax. JSX/TSX is parsed with Babel before apply. Nothing was applied |
+| `aimode` generated JSX has `{/ comment /}` or missing arrays | AI Mode renders Markdown emphasis and citation markers. The CLI now asks the agent to encode `*`, `[`, and `]`, repairs stripped JSX comment asterisks, and re-parses JSX before apply. Restart `aimode`, verify `aimode --version`, and rerun the request |
 | `aimode` wrote code but no files appeared | the agent stopped before `done`. Its complete staged files are previewed; answer `y` to apply them anyway, use `--yes`, or rerun with a more specific request. Invalid JS/JSON/HTML/CSS gets up to three automatic repair turns first |
 | generated HTML is missing all closing tags or the page is blank | this was an AI Mode transport issue fixed in 0.5.0. Restart `aimode`, verify `aimode --version`, and rerun the request. The agent now encodes tags as `\u003c`/`\u003e`, rejects unbalanced HTML, and reviews the staged files before apply |
 | generated CSS contains `}\ n` | 0.5.0 recognizes this transport artifact and restores the newline automatically; if it still appears, rerun the request so the file is staged again |

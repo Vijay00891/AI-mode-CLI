@@ -11,6 +11,11 @@ import {
   truncateDisplay,
   templateExpressionIssues,
   decodeTransportContent,
+  repairJsxCommentAsterisks,
+  repairBrokenTokenWraps,
+  jsxCommentTransportIssues,
+  jsxSyntaxIssues,
+  normalizeWriteContent,
   requestNeedsProjectPlan,
   setupPlanProblems,
   workspaceHasImplementation,
@@ -68,6 +73,117 @@ test("template expressions outside strings are detected", () => {
 test("transport content decodes protected backticks", () => {
   assert.equal(decodeTransportContent("\\u0060Hello\\u0060"), "`Hello`");
   assert.equal(decodeTransportContent("\\u003cdiv\\u003e"), "<div>");
+  assert.equal(decodeTransportContent("2 \\u002a 3"), "2 * 3");
+  assert.equal(decodeTransportContent("const a = \\u005b1, 2\\u005d;"), "const a = [1, 2];");
+});
+
+test("stripped JSX comment asterisks are repaired", () => {
+  assert.equal(repairJsxCommentAsterisks("  {/ Header /}"), "  {/* Header */}");
+  assert.equal(
+    repairJsxCommentAsterisks("  {/* Announcement Bar /}"),
+    "  {/* Announcement Bar */}"
+  );
+  assert.equal(repairJsxCommentAsterisks("  {/ Trust Pillars */}"), "  {/* Trust Pillars */}");
+  assert.equal(repairJsxCommentAsterisks("  {/* Already valid */}"), "  {/* Already valid */}");
+  assert.equal(
+    repairJsxCommentAsterisks('const s = "{/ Header /}";'),
+    'const s = "{/ Header /}";'
+  );
+  assert.equal(
+    repairJsxCommentAsterisks("/* {/ Header /} */"),
+    "/* {/ Header /} */"
+  );
+  assert.equal(
+    normalizeWriteContent("src/App.jsx", "  {/ Hero Section /}\n  <div />"),
+    "  {/* Hero Section */}\n  <div />"
+  );
+  assert.equal(
+    normalizeWriteContent("notes.txt", "{/ keep text /}"),
+    "{/ keep text /}"
+  );
+});
+
+test("jsx validation catches broken comments, quotes, arrays, and strings", () => {
+  assert.deepEqual(jsxSyntaxIssues("src/App.jsx", "export default function App() { return <div />; }", ".jsx"), []);
+  // A stripped comment can look like a valid regex literal to a parser, so
+  // jsxCommentTransportIssues handles that case separately.
+  assert.equal(
+    jsxCommentTransportIssues(
+      "src/App.jsx",
+      "export default function App() {\n  return <div>{/ Header /}</div>;\n}"
+    ).length,
+    1
+  );
+
+  const quoteIssues = jsxSyntaxIssues(
+    "src/App.jsx",
+    "const item = {\n  image: 'unsplash.com badge: 'Bestseller',\n};",
+    ".jsx"
+  );
+  assert.equal(quoteIssues.length, 1);
+  assert.match(quoteIssues[0], /src\/App\.jsx:2/);
+
+  const lostArrayIssues = jsxSyntaxIssues("src/App.jsx", "const a =;", ".jsx");
+  assert.equal(lostArrayIssues.length, 1);
+
+  // JSX attribute strings may contain a newline, so a split class name is valid
+  // syntax; repairBrokenTokenWraps rejoins it before validation.
+  const brokenStringIssues = jsxSyntaxIssues(
+    "src/App.jsx",
+    'const App = () => <img className="h-[500px] w-f\n\null object-cover" />;',
+    ".jsx"
+  );
+  assert.deepEqual(brokenStringIssues, []);
+  assert.equal(
+    repairBrokenTokenWraps('className="h-[500px] w-f\n\null object-cover"'),
+    'className="h-[500px] w-full object-cover"'
+  );
+  assert.equal(
+    normalizeWriteContent("src/App.jsx", 'className="h-[500px] w-f\n\null object-cover"'),
+    'className="h-[500px] w-full object-cover"'
+  );
+
+  const tsxIssues = jsxSyntaxIssues(
+    "src/App.tsx",
+    "type Props = { name: string };\nexport default function App({ name }: Props) { return <h1>{name}</h1>; }",
+    ".tsx"
+  );
+  assert.deepEqual(tsxIssues, []);
+});
+
+test("corrupted generated JSX is repaired then rejected with the exact line", () => {
+  const corrupted = [
+    "const ELIXIRS = [",
+    "  { id: 'blood-orange', name: 'Blood Orange', image: 'unsplash.com badge: 'Bestseller' },",
+    "];",
+    "",
+    "export default function App() {",
+    "  return (",
+    "    <div>",
+    "      {/ Header /}",
+    '      <img className="h-[500px] w-f',
+    "",
+    'ull object-cover" />',
+    "    </div>",
+    "  );",
+    "}"
+  ].join("\n");
+  const normalized = normalizeWriteContent("src/App.jsx", corrupted);
+  assert.match(normalized, /\{\/\* Header \*\/\}/);
+  assert.match(normalized, /w-full object-cover/);
+  assert.deepEqual(jsxCommentTransportIssues("src/App.jsx", normalized), []);
+  const issues = jsxSyntaxIssues("src/App.jsx", normalized, ".jsx");
+  assert.equal(issues.length, 1);
+  assert.match(issues[0], /src\/App\.jsx:2:/);
+  assert.match(issues[0], /image: 'unsplash\.com badge/);
+});
+
+test("jsx comment transport issues include a precise asterisk hint", () => {
+  const issues = jsxCommentTransportIssues("src/App.jsx", "  {/ Header /}");
+  assert.equal(issues.length, 1);
+  assert.match(issues[0], /src\/App\.jsx:1/);
+  assert.match(issues[0], /u002a/);
+  assert.deepEqual(jsxCommentTransportIssues("src/App.jsx", "  {/* Header */}"), []);
 });
 
 test("parseAction restores protected backticks in write content", () => {
@@ -77,6 +193,15 @@ test("parseAction restores protected backticks in write content", () => {
   );
   assert.equal(result.ok, true);
   assert.equal(result.action.content, "const msg = `Hello ${email}`;");
+});
+
+test("parseAction restores protected asterisks and square brackets", () => {
+  const result = parseAction(
+    '{"action":"write","path":"src/App.jsx","content":"const a = \\\\u005b1, 2\\\\u005d;\\nconst b = 2 \\\\u002a 3;\\n{/* note */}","nonce":"ABC123"}',
+    "ABC123"
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.action.content, "const a = [1, 2];\nconst b = 2 * 3;\n{/* note */}");
 });
 
 test("setup plan must cover discovery, dependencies, and verification", () => {

@@ -30,6 +30,7 @@ import {
   writeFile
 } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { parse as parseJavaScriptWithBabel } from "@babel/parser";
 import { createInterface as createLineInterface } from "node:readline";
 import {
   cpus,
@@ -2768,10 +2769,141 @@ function decodeTransportContent(value) {
   return String(value)
     .replace(/\\u003c(?=\/?[A-Za-z!])/g, "<")
     .replace(/\\u003e/g, ">")
+    // AI Mode also renders Markdown emphasis and citation markers. Asterisks
+    // are removed from JSX block comments and square brackets can be treated
+    // as citations, so the prompt asks for these escapes too.
+    .replace(/\\u002a/g, "*")
+    .replace(/\\u005b/g, "[")
+    .replace(/\\u005d/g, "]")
     // Google renders backticks as Markdown and removes them before the CLI
     // reads the reply. Double-escaped \u0060 is how a protected template
     // literal comes back through that renderer.
     .replace(/\\u0060/g, "`");
+}
+
+// Build a mask of characters that are outside quoted strings and comments. It
+// keeps the comment repair from rewriting text that merely contains the same
+// characters inside a string literal.
+function jsxOutsideMask(text) {
+  const mask = new Uint8Array(text.length);
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let inBlockComment = false;
+  let inLineComment = false;
+  let inJsxComment = false;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    const next = text[index + 1];
+    mask[index] =
+      !inSingle && !inDouble && !inTemplate && !inBlockComment && !inLineComment && !inJsxComment
+        ? 1
+        : 0;
+    if (char === "\n") {
+      // A raw newline cannot continue a single- or double-quoted JavaScript
+      // string. Reset even when the file is currently invalid, otherwise one
+      // broken quote would hide every later comment from the repair pass.
+      inLineComment = false;
+      inSingle = false;
+      inDouble = false;
+      escaped = false;
+    }
+    if (inLineComment) {
+      continue;
+    }
+    if (inJsxComment) {
+      // Close a healthy `*/}` or the transport-corrupted `/}` form. Without
+      // this, one broken JSX comment would look like an unterminated block
+      // comment and hide every later comment from the repair pass.
+      if ((char === "*" || char === "/") && next === (char === "*" ? "/" : "}")) {
+        inJsxComment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (char === "*" && next === "/") {
+        inBlockComment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (inSingle || inDouble || inTemplate) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (char === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (inSingle && char === "'") inSingle = false;
+      else if (inDouble && char === '"') inDouble = false;
+      else if (inTemplate && char === "`") inTemplate = false;
+      continue;
+    }
+    if (char === "{" && next === "/" && text[index + 2] === "*") {
+      inJsxComment = true;
+      index += 2;
+      continue;
+    }
+    if (char === "/" && next === "/") {
+      inLineComment = true;
+      index += 1;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      inBlockComment = true;
+      index += 1;
+      continue;
+    }
+    if (char === "'") inSingle = true;
+    else if (char === '"') inDouble = true;
+    else if (char === "`") inTemplate = true;
+  }
+  return mask;
+}
+
+function replaceOutsideJsxStrings(text, regex, replacer) {
+  const mask = jsxOutsideMask(text);
+  return text.replace(regex, (...args) => {
+    const offset = args[args.length - 2];
+    if (!mask[offset]) return args[0];
+    return replacer(...args);
+  });
+}
+
+// AI Mode can render `/* ... */` as Markdown emphasis and drop both asterisks,
+// turning a JSX comment `{/* note */}` into the syntax error `{/ note /}`.
+// Repairing a JSX comment is deterministic and breaks the repair loop without
+// another round trip to the model.
+function repairJsxCommentAsterisks(content) {
+  let out = String(content);
+  // Inline comments with a space around the text are almost certainly JSX
+  // comments, not regex literals such as `{/foo/}`.
+  out = replaceOutsideJsxStrings(
+    out,
+    /\{\/(?!\*)([ \t][^{}\n]*?[ \t])\*?\/\}/g,
+    (_, body) => `{/*${body}*/}`
+  );
+  // Also repair a comment that kept its opening `*` but lost the closing one.
+  out = replaceOutsideJsxStrings(out, /\{\/\*([^\n]*?)\*?\/\}/g, (_, body) => `{/*${body}*/}`);
+  return out;
+}
+
+// The model occasionally emits a blank line inside a hyphenated CSS class or
+// identifier (`w-f` + blank + `ull`). A hyphen makes the rejoin unambiguous.
+function repairBrokenTokenWraps(content) {
+  return String(content).replace(
+    /([A-Za-z0-9]+-[A-Za-z0-9]*[A-Za-z0-9])\n[ \t]*\n[ \t]*([A-Za-z0-9]+)/g,
+    "$1$2"
+  );
+}
+
+function normalizeJsxArtifacts(path, content) {
+  if (!/\.[cm]?[jt]sx?$/i.test(String(path || ""))) return content;
+  return repairBrokenTokenWraps(repairJsxCommentAsterisks(content));
 }
 
 function normalizeCssArtifacts(content) {
@@ -2784,8 +2916,9 @@ function normalizeCssArtifacts(content) {
 }
 
 function normalizeWriteContent(path, content) {
-  const out = decodeTransportContent(content);
-  return /\.css$/i.test(String(path || "")) ? normalizeCssArtifacts(out) : out;
+  let out = decodeTransportContent(content);
+  if (/\.css$/i.test(String(path || ""))) out = normalizeCssArtifacts(out);
+  return normalizeJsxArtifacts(path, out);
 }
 
 // Old text must match the file exactly, so only decode the transport escape.
@@ -2912,12 +3045,12 @@ function diagnoseEditMiss(rel, file, needle) {
       `edit.old was not found in ${rel}, but part of it matches line ${anchor.index + 1}. ` +
       `The current text there is:\n${snippet}\n` +
       "Copy those exact lines into old (same indentation and whitespace), or use a shorter 1-3 line span. " +
-      "Keep every <, >, and backtick encoded as \\u003c, \\u003e, and \\u0060."
+      "Keep every <, >, backtick, *, [, and ] encoded as \\u003c, \\u003e, \\u0060, \\u002a, \\u005b, and \\u005d."
     );
   }
   return (
     `edit.old was not found in ${rel}. Copy old verbatim from the read context, including indentation ` +
-    "and whitespace, or use a shorter 1-3 line span. Keep every <, >, and backtick encoded as \\u003c, \\u003e, and \\u0060."
+    "and whitespace, or use a shorter 1-3 line span. Keep every <, >, backtick, *, [, and ] encoded as \\u003c, \\u003e, \\u0060, \\u002a, \\u005b, and \\u005d."
   );
 }
 
@@ -4129,7 +4262,7 @@ ${projectSetup ? `${PROJECT_SETUP_RULES}\n` : ""}- Inspect the attached image(s)
 ${IMAGE_WORKFLOW_RULES}
 ${accessRule}
 ${shellRule}
-- TRANSPORT SAFETY: encode every less-than sign as \\u003c, every greater-than sign as \\u003e, and every backtick as \\u0060 inside content, old, and new. The CLI decodes them. Never place raw HTML tags or raw backticks in those strings; JavaScript template literals must be written with \\u0060 delimiters.
+- TRANSPORT SAFETY: encode every less-than sign as \\u003c, every greater-than sign as \\u003e, every backtick as \\u0060, every asterisk as \\u002a, every opening square bracket as \\u005b, and every closing square bracket as \\u005d inside content, old, and new. The CLI decodes them. Never place raw HTML tags, raw backticks, raw asterisks, or raw square brackets in those strings; JavaScript template literals must be written with \\u0060 delimiters and JSX comments must use \\u002a for both asterisks.
 - The CLI validates staged syntax and linked assets before applying. Fix reported problems with a targeted edit or a valid complete write.
 - Do not claim a file was changed until the CLI reports that the diff was applied.
 - Use ask only for a specific blocking decision. When the user answers, use the answer and never repeat the question. When finished, call done.`;
@@ -4361,7 +4494,7 @@ ${skillsText ? `- Skills are optional local workflows. Load one with the skill a
 - Do not list the same directory repeatedly; its listing is already in "Latest tool result" or the workspace tree.
 - You may stage a file more than once, but each revision must be materially different. Once it is staged, move on to apply and verification.
 - If the user says an element is missing, the page is blank/broken, or asks you to review, first find the actual cause. Check that HTML tags are closed, that the linked CSS/JS files exist, and that IDs/classes used by JavaScript exist in the HTML. Never fix a UI report by rewriting the same file with identical content.
-- TRANSPORT SAFETY: Google AI Mode deletes raw HTML tags and Markdown backticks from replies before the CLI can read them. In every "content", "old", and "new" string, encode each less-than sign as \\u003c, each greater-than sign as \\u003e, and each backtick as \\u0060. The CLI decodes these back to <, >, and \\u0060 before matching or writing. Example content fragment: \\u003cdiv class=\\"box\\"\\u003eHi\\u003c/div\\u003e and \\u0060Hello \\u0024{name}\\u0060. Apply this to HTML, CSS, JavaScript, JSX, and TypeScript. Never place raw HTML tags or raw backticks inside content, old, or new.
+- TRANSPORT SAFETY: Google AI Mode deletes raw HTML tags, Markdown backticks, and Markdown-sensitive punctuation from replies before the CLI can read them. In every "content", "old", and "new" string, encode each less-than sign as \\u003c, each greater-than sign as \\u003e, each backtick as \\u0060, each asterisk as \\u002a, each opening square bracket as \\u005b, and each closing square bracket as \\u005d. The CLI decodes these back to <, >, \\u0060, *, [, and ] before matching or writing. Example content fragment: \\u003cdiv class=\\"box\\"\\u003eHi\\u003c/div\\u003e, \\u0060Hello \\u0024{name}\\u0060, and a JSX comment \\u007b\\u002f\\u002a note \\u002a\\u002f\\u007d. Apply this to HTML, CSS, JavaScript, JSX, and TypeScript. Never place raw HTML tags, raw backticks, raw asterisks, or raw square brackets inside content, old, or new.
 - Use ask only when a specific missing decision blocks all progress. If the request is vague or is only a greeting, inspect the workspace and explain what you found through done.summary instead of asking a generic "How can I help?" question.
 - When the user answers, use that answer. Never repeat a question that is already answered in "User answers in this request".
 - A write must contain the complete file. An edit must contain the exact existing old text and the complete replacement for that span. Never send a diff, a partial file, an ellipsis, or "rest unchanged".
@@ -4558,6 +4691,62 @@ async function validateSyntax(staged, workDir, noCheck) {
       }
     }
   }
+}
+
+// Node cannot parse JSX. Without a JSX parser the CLI applied broken JSX and
+// only Vite caught it later, which made the repair loop slow and noisy. Babel
+// gives us the same line/column error before apply, so the agent gets a precise
+// fix instruction instead of a build failure.
+function jsxSyntaxIssues(rel, text, ext) {
+  const extension = String(ext || "").toLowerCase();
+  if (![".jsx", ".tsx", ".ts"].includes(extension)) return [];
+  const source = String(text).replace(/^\uFEFF/, "");
+  const plugins =
+    extension === ".tsx" ? ["jsx", "typescript"] : extension === ".ts" ? ["typescript"] : ["jsx"];
+  try {
+    parseJavaScriptWithBabel(source, {
+      sourceType: "unambiguous",
+      plugins,
+      allowReturnOutsideFunction: true,
+      allowAwaitOutsideFunction: true,
+      errorRecovery: false
+    });
+    return [];
+  } catch (error) {
+    const line = Number(error?.loc?.line || 0);
+    const column = Number(error?.loc?.column || 0);
+    const message = String(error?.message || error).replace(/\s*\(\d+:\d+\)\s*$/, "");
+    const location = line ? `:${line}:${column + 1}` : "";
+    let excerpt = "";
+    if (line) {
+      const sourceLine = String(source).split("\n")[line - 1] || "";
+      excerpt = `\n  ${clip(sourceLine.trimEnd(), 220)}\n  ${" ".repeat(
+        Math.min(column + 1, 100)
+      )}^`;
+    }
+    return [`${rel}${location}: ${message}${excerpt}`];
+  }
+}
+
+// Whole-line comments are repaired automatically, but detect any remaining
+// `{/ ... /}` form so the next prompt gets a precise asterisk hint instead of a
+// generic parse error.
+function jsxCommentTransportIssues(rel, text) {
+  const issues = [];
+  String(text)
+    .split("\n")
+    .forEach((line, index) => {
+      const trimmed = line.trim();
+      const missingAsterisk =
+        /\{\/(?!\*)[ \t][^{}\n]*?[ \t]\*?\/\}/.test(line) ||
+        (trimmed.startsWith("{/*") && trimmed.endsWith("/}") && !trimmed.endsWith("*/}"));
+      if (!missingAsterisk) return;
+      issues.push(
+        `${rel}:${index + 1}: JSX comment lost one or both asterisks. ` +
+          "AI Mode may have rendered /* ... */ as Markdown emphasis; encode each * as \\u002a in content."
+      );
+    });
+  return issues;
 }
 
 // AI Mode treats backticks as Markdown delimiters and can remove them from a
@@ -4875,6 +5064,15 @@ async function validateStaged(staged, workDir, noCheck, root = workDir) {
         hasTransportIssue = true;
         for (const issue of templateIssues) issues.push(issue);
       }
+      const commentIssues = jsxCommentTransportIssues(change.rel, change.newText);
+      if (commentIssues.length) {
+        hasTransportIssue = true;
+        for (const issue of commentIssues) issues.push(issue);
+      }
+      const jsxIssues = jsxSyntaxIssues(change.rel, change.newText, ext);
+      if (jsxIssues.length) {
+        for (const issue of jsxIssues) issues.push(issue);
+      }
     }
     if (ext === ".html" || ext === ".htm") {
       const htmlIssues = htmlStructureIssues(change.rel, change.newText);
@@ -4895,9 +5093,10 @@ async function validateStaged(staged, workDir, noCheck, root = workDir) {
   if (!issues.length) return;
   const transportHint =
     hasHtmlStructureIssue || hasTransportIssue
-      ? "\nTransport note: Google AI Mode may have removed raw HTML tags or backticks from your last reply. " +
-        "In the next write, encode every < as \\u003c, every > as \\u003e, and every backtick as \\u0060 " +
-        "inside content, old, and new; the CLI decodes them back."
+      ? "\nTransport note: Google AI Mode may have removed raw HTML tags, backticks, asterisks, or square brackets from your last reply. " +
+        "In the next write, encode every < as \\u003c, every > as \\u003e, every backtick as \\u0060, " +
+        "every * as \\u002a, every [ as \\u005b, and every ] as \\u005d inside content, old, and new; " +
+        "the CLI decodes them back."
       : "";
   const headline = clip(issues[0], 320);
   throw new AimodeError(
@@ -7518,8 +7717,9 @@ async function runAgent(session, request, options) {
             latest =
               `Your staged files failed validation:\n${clip(detail, 1800)}\n` +
               "Fix the reported file with a complete write or a targeted edit, then call done again. " +
-              "Do not repeat the same invalid content. If HTML tags or template literals are reported, " +
-              "encode every < as \\u003c, every > as \\u003e, and every backtick as \\u0060 in content.";
+              "Do not repeat the same invalid content. If HTML tags, template literals, or JSX syntax are reported, " +
+              "encode every < as \\u003c, every > as \\u003e, every backtick as \\u0060, every * as \\u002a, " +
+              "every [ as \\u005b, and every ] as \\u005d in content.";
             if (!options.json) {
               uiWarning(`${firstLine} (asking the agent to fix it)`);
             }
@@ -7689,7 +7889,7 @@ async function runAgent(session, request, options) {
               `Your staged files failed validation:\n${clip(detail, 1800)}\n` +
               "Fix the reported file NOW with one complete write or one targeted edit, then call done. " +
               "The complete staged content is shown above. Do not repeat the same invalid content. " +
-              "If HTML tags or template literals are reported, encode every < as \\u003c, every > as \\u003e, and every backtick as \\u0060 in content.",
+              "If HTML tags, template literals, or JSX syntax are reported, encode every < as \\u003c, every > as \\u003e, every backtick as \\u0060, every * as \\u002a, every [ as \\u005b, and every ] as \\u005d in content.",
             step: steps + 1,
             maxSteps: stepLimit,
             staged,
@@ -9181,6 +9381,11 @@ export {
   truncateDisplay,
   templateExpressionIssues,
   decodeTransportContent,
+  repairJsxCommentAsterisks,
+  repairBrokenTokenWraps,
+  jsxCommentTransportIssues,
+  jsxSyntaxIssues,
+  normalizeWriteContent,
   requestNeedsProjectPlan,
   setupPlanProblems,
   workspaceHasImplementation,
