@@ -4718,13 +4718,19 @@ function jsxSyntaxIssues(rel, text, ext) {
     const message = String(error?.message || error).replace(/\s*\(\d+:\d+\)\s*$/, "");
     const location = line ? `:${line}:${column + 1}` : "";
     let excerpt = "";
+    let hint = "";
     if (line) {
       const sourceLine = String(source).split("\n")[line - 1] || "";
       excerpt = `\n  ${clip(sourceLine.trimEnd(), 220)}\n  ${" ".repeat(
         Math.min(column + 1, 100)
       )}^`;
+      if (/\b(?:const|let|var)\b[^\n]*=\s*;/.test(sourceLine)) {
+        hint =
+          " The expression after '=' is missing; AI Mode may have treated [ ... ] as citation markers. " +
+          "Encode every [ as \\u005b and every ] as \\u005d in content.";
+      }
     }
-    return [`${rel}${location}: ${message}${excerpt}`];
+    return [`${rel}${location}: ${message}${excerpt}${hint}`];
   }
 }
 

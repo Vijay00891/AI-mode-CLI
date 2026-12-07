@@ -125,6 +125,7 @@ test("jsx validation catches broken comments, quotes, arrays, and strings", () =
 
   const lostArrayIssues = jsxSyntaxIssues("src/App.jsx", "const a =;", ".jsx");
   assert.equal(lostArrayIssues.length, 1);
+  assert.match(lostArrayIssues[0], /u005b/);
 
   // JSX attribute strings may contain a newline, so a split class name is valid
   // syntax; repairBrokenTokenWraps rejoins it before validation.
