@@ -2896,7 +2896,7 @@ function repairJsxCommentAsterisks(content) {
 // identifier (`w-f` + blank + `ull`). A hyphen makes the rejoin unambiguous.
 function repairBrokenTokenWraps(content) {
   return String(content).replace(
-    /([A-Za-z0-9]+-[A-Za-z0-9]*[A-Za-z0-9])\n[ \t]*\n[ \t]*([A-Za-z0-9]+)/g,
+    /([A-Za-z0-9]+-[A-Za-z0-9]*[A-Za-z0-9])\r?\n[ \t]*\r?\n[ \t]*([A-Za-z0-9]+)/g,
     "$1$2"
   );
 }

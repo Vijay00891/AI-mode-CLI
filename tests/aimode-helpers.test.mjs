@@ -139,6 +139,7 @@ test("jsx validation catches broken comments, quotes, arrays, and strings", () =
     repairBrokenTokenWraps('className="h-[500px] w-f\n\null object-cover"'),
     'className="h-[500px] w-full object-cover"'
   );
+  assert.equal(repairBrokenTokenWraps("w-f\r\n\r\null"), "w-full");
   assert.equal(
     normalizeWriteContent("src/App.jsx", 'className="h-[500px] w-f\n\null object-cover"'),
     'className="h-[500px] w-full object-cover"'
