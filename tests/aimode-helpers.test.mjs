@@ -451,6 +451,34 @@ test("Python projects get pip, Django, and pytest commands instead of npm", asyn
   }
 });
 
+test("unknown stacks are detected without hardcoded commands", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aimode-generic-"));
+  try {
+    await writeFile(join(root, "Cargo.toml"), "[package]\nname = \"demo\"\n", "utf8");
+    await writeFile(join(root, "go.mod"), "module example.com/demo\n", "utf8");
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src", "main.rs"), "fn main() {}\n", "utf8");
+    await writeFile(join(root, "main.go"), "package main\nfunc main() {}\n", "utf8");
+
+    const info = await projectWorkflowInfo(root, new Map());
+    const other = info.stacks.find((stack) => stack.id === "other");
+    assert.ok(other, "expected a generic stack");
+    assert.ok(other.manifests.includes("Cargo.toml"));
+    assert.ok(other.manifests.includes("go.mod"));
+    assert.equal(other.install, "");
+    assert.equal(other.verify, "");
+    assert.match(other.note, /native toolchain/);
+    assert.equal(info.hasManifest, true);
+    assert.ok(isDependencyManifest("Cargo.toml"));
+    assert.ok(isDependencyManifest("go.mod"));
+    assert.match(projectWorkflowText(info), /Cargo\.toml/);
+    assert.match(projectWorkflowText(info), /AI-selected stack/);
+    assert.equal(await workspaceHasImplementation(root), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Java projects get Maven or Gradle commands instead of npm", async () => {
   const root = await mkdtemp(join(tmpdir(), "aimode-java-"));
   try {

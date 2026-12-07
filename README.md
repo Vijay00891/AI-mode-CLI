@@ -535,9 +535,13 @@ manifests and uses that stack's own tooling:
 
 Framework detection includes Django, Flask, FastAPI, Spring Boot, Quarkus, and
 Micronaut, plus the usual Node frameworks. The prompt explicitly tells the
-model never to run npm in a Python or Java project. JavaScript/TypeScript/JSX
-and JSON are syntax-checked before apply; Python and Java are verified by their
-own compiler or test command after apply.
+model never to run npm in a non-Node project. These tables are **hints, not
+limits**: for any stack without a hint — Rust, Go, .NET, Ruby, PHP, C/C++,
+Swift, Dart, Elixir, Scala, Clojure, Haskell, or anything else — the CLI only
+detects the manifest, tells the model to read it, and lets the model choose the
+native install/build/test commands. No per-language command table is required.
+JavaScript/TypeScript/JSX and JSON are syntax-checked before apply; all other
+languages are verified by their own compiler or test command after apply.
 
 For a new or empty project, the CLI adds a hard setup gate before any write,
 scaffold, install, or apply. The agent must first inspect the workspace, identify
