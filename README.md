@@ -781,6 +781,7 @@ Interactive commands:
 /read <path> [a-b]    read a file or line range (absolute paths allowed)
 /add <path>           keep a file in the prompt context (absolute paths allowed)
 /image <path>         attach an image for the next message (native upload)
+/paste                attach a screenshot from the clipboard (Ctrl+V)
 /drop <path>          remove it
 /files                list attached files
 /diff                 show the last preview
@@ -827,8 +828,11 @@ generated files stay out of the prompt unless you name them directly.
 
 `@path` in a request attaches that file. Image files use the same native upload
 path as `--image`. You can also attach one explicitly with `/image <path>` (or
-`/img`), which validates the extension and 20 MB size limit before adding it;
-the next message uploads it. The first upload is cached by content hash and later steps
+`/img`), which validates the extension and 20 MB size limit before adding it.
+For a screenshot, press `Ctrl+V` at the prompt or run `/paste` (alias `/clip`):
+the CLI reads the clipboard bitmap, saves it as a PNG, and attaches it to the
+next message. If the terminal intercepts `Ctrl+V`, `/paste` is the reliable
+fallback. The next message uploads it. The first upload is cached by content hash and later steps
 ask `/async/folwr` with the existing image context, so the browser composer is
 not driven again. Image mode uses the same full action set as text mode,
 including `stat`, `glob`, `grep`, `mkdir`, `move`, and `trash`, and includes the
@@ -1107,8 +1111,10 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `aimode` replies “no response available for this search” | Google returned its soft failure instead of an action; `aimode` retries the same step once. If it repeats, refresh `https://www.google.com` in the dedicated Chrome window and rerun |
 | `aimode` is asked what model it uses | answered locally, with no Google call: it sends prompts to Google AI Mode (add `--pro` for Pro) and does not run a local model |
 | `aimode` staged files still fail validation | the agent retried three times; fix the reported line, tag, or CSS block, or use `--no-check` for JSONC/unusual syntax. JSX/TSX is parsed with Babel before apply. Nothing was applied |
+| `aimode` reports `${...}` on lines that are valid JSX | restart the CLI and check `aimode --version`; versions before 0.12.0 flagged literal dollars in JSX text. 0.12.0 uses Babel `JSXText` ranges, and when an unrelated syntax error prevents Babel it reports that real parse error instead of guessing about every `${...}` |
 | `aimode` generated JSX has `{/ comment /}`, missing arrays, or `from 'react '` | AI Mode renders Markdown emphasis and citation markers. The CLI now asks the agent to encode `*`, `[`, and `]`, repairs stripped JSX comment asterisks and trailing import-specifier spaces, and re-parses JSX before apply. Restart `aimode`, verify `aimode --version`, and rerun the request |
 | `aimode` wrote `unsplash.com` or another placeholder instead of images | 0.12.0 tells the agent never to use bare placeholder image values and rejects host-only image sources such as `src="unsplash.com"` during staged-file validation, so the agent gets an actionable error instead of applying broken images. Ask for local SVG artwork, verified direct image URLs, or a shell download; with shell disabled the agent can still create real local SVGs. Use `/image <path>` to give the agent a reference image. `--image` and `/image` attach an image to the agent's next message; they do not generate one |
+| `Ctrl+V` does not attach a screenshot | some terminals consume `Ctrl+V` before the CLI sees it. Run `/paste` (or `/clip`) instead. On Windows the CLI reads a clipboard bitmap, or image files copied in Explorer; on macOS it converts the clipboard to PNG; on Linux it tries `wl-paste` and `xclip`. Use `/image <path>` if no clipboard tool is available |
 | `aimode` wrote code but no files appeared | the agent stopped before `done`. Its complete staged files are previewed; answer `y` to apply them anyway, use `--yes`, or rerun with a more specific request. Invalid JS/JSON/HTML/CSS gets up to three automatic repair turns first |
 | generated HTML is missing all closing tags or the page is blank | this was an AI Mode transport issue fixed in 0.5.0. Restart `aimode`, verify `aimode --version`, and rerun the request. The agent now encodes tags as `\u003c`/`\u003e`, rejects unbalanced HTML, and reviews the staged files before apply |
 | generated CSS contains `}\ n` | 0.5.0 recognizes this transport artifact and restores the newline automatically; if it still appears, rerun the request so the file is staged again |

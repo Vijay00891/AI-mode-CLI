@@ -428,6 +428,7 @@ ${bold("Interactive commands:")}
   /read <path> [a-b]       Read a file or line range (absolute paths allowed)
   /add <path>              Keep a file in the prompt context (absolute paths allowed)
   /image <path>            Attach an image for the next message (native upload)
+  /paste                   Attach a screenshot from the clipboard (Ctrl+V)
   /drop <path>             Remove it from context
   /files                   List attached files
   /diff                    Show the last preview
@@ -461,7 +462,7 @@ ${styleInlineCodes(
   wrapBlock(
     "  ",
     "  ",
-    "You can also mention files with @path. Image files mentioned with @path, attached with /image, or passed with --image are uploaded natively through the dedicated Chrome AI Mode composer once; later steps reuse that cached upload. The agent can list and read files anywhere on this machine, including absolute paths. Staged writes and edits are limited to the workspace unless --allow-outside-writes is supplied. Shell access is opt-in: use --allow-shell (ask before each command) or --full-control (no prompts). Manual mode asks before writes, semi-automatic applies edits but asks before shell commands, and automatic applies edits but still asks before critical shell commands. Shell commands run with your full user permissions and are not sandboxed."
+    "You can also mention files with @path. Image files mentioned with @path, attached with /image, pasted from the clipboard with /paste or Ctrl+V, or passed with --image are uploaded natively through the dedicated Chrome AI Mode composer once; later steps reuse that cached upload. The agent can list and read files anywhere on this machine, including absolute paths. Staged writes and edits are limited to the workspace unless --allow-outside-writes is supplied. Shell access is opt-in: use --allow-shell (ask before each command) or --full-control (no prompts). Manual mode asks before writes, semi-automatic applies edits but asks before shell commands, and automatic applies edits but still asks before critical shell commands. Shell commands run with your full user permissions and are not sandboxed."
   )
 )}`;
 }
@@ -5358,7 +5359,11 @@ function jsxTextRanges(rel, text) {
       errorRecovery: true
     });
   } catch {
-    return [];
+    // Babel throws on some fatal syntax errors even with errorRecovery. Without
+    // a usable AST we cannot tell a literal `$` in JSX text from a stripped
+    // template literal, so let jsxSyntaxIssues report the real parse error
+    // first instead of producing false `${...}` messages on every valid dollar.
+    return null;
   }
   const ranges = [];
   const seen = new Set();
@@ -5396,6 +5401,101 @@ function jsxTextRanges(rel, text) {
   return ranges;
 }
 
+function matchingBraceEnd(text, openIndex) {
+  let depth = 0;
+  let quote = "";
+  let lineComment = false;
+  let blockComment = false;
+  for (let index = openIndex; index < text.length; index += 1) {
+    const char = text[index];
+    const next = text[index + 1];
+    if (lineComment) {
+      if (char === "\n") lineComment = false;
+      continue;
+    }
+    if (blockComment) {
+      if (char === "*" && next === "/") {
+        blockComment = false;
+        index += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (char === "\\") {
+        index += 1;
+        continue;
+      }
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === "/" && next === "/") {
+      lineComment = true;
+      index += 1;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      blockComment = true;
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === "`") {
+      quote = char;
+      continue;
+    }
+    if (char === "{") depth += 1;
+    else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return -1;
+}
+
+// Babel hard-fails on some syntax errors even with errorRecovery. In that case,
+// use a conservative JSX-text check so a literal `$` inside an element is not
+// reported as a stripped template literal. The check requires an opening tag
+// immediately before the dollar, no open expression container between them,
+// and a child/closing tag (or JSX text) after the expression.
+function looksLikeJsxTextFallback(text, dollarOffset) {
+  const mask = jsxOutsideMask(text);
+  const previousUnmasked = (char, from) => {
+    for (let index = from; index >= 0; index -= 1) {
+      if (mask[index] && text[index] === char) return index;
+    }
+    return -1;
+  };
+  const tagEnd = previousUnmasked(">", dollarOffset - 1);
+  if (tagEnd < 0) return false;
+  const tagStart = previousUnmasked("<", tagEnd - 1);
+  if (tagStart < 0) return false;
+  if (text[tagStart + 1] === "/" || text[tagStart + 1] === "!") return false;
+  const tagNameStart = text[tagStart + 1];
+  if (tagNameStart !== ">" && !/[A-Za-z_$]/.test(tagNameStart || "")) return false;
+  let beforeTagEnd = tagEnd - 1;
+  while (beforeTagEnd > tagStart && /\s/.test(text[beforeTagEnd])) beforeTagEnd -= 1;
+  if (["=", "-", "<", ">"].includes(text[beforeTagEnd])) return false;
+
+  let depth = 0;
+  for (let index = tagEnd + 1; index < dollarOffset; index += 1) {
+    if (!mask[index]) continue;
+    if (text[index] === "{") depth += 1;
+    else if (text[index] === "}") depth -= 1;
+  }
+  if (depth > 0) return false;
+
+  const expressionEnd = matchingBraceEnd(text, dollarOffset + 1);
+  if (expressionEnd < 0) return false;
+  const rest = text.slice(expressionEnd);
+  const next = rest.match(/[^\s]/)?.[0];
+  if (!next) return false;
+  if (next === "<") return true;
+  if (["}", ";", ")", ",", "]", "="].includes(next)) return false;
+  const nextTag = rest.indexOf("<");
+  if (nextTag < 0) return false;
+  const stop = rest.search(/[;{}()[\]]/);
+  return stop < 0 || nextTag < stop;
+}
+
 // AI Mode treats backticks as Markdown delimiters and can remove them from a
 // JSON reply. The result is syntactically broken JavaScript such as
 // `message: Hello ${name}`. Detect interpolation outside a string/template so
@@ -5404,7 +5504,9 @@ function templateExpressionIssues(rel, text) {
   const issues = [];
   const jsxRanges = jsxTextRanges(rel, text);
   const isJsxText = (offset) =>
-    jsxRanges.some(([start, end]) => offset >= start && offset < end);
+    jsxRanges === null
+      ? looksLikeJsxTextFallback(text, offset)
+      : jsxRanges.some(([start, end]) => offset >= start && offset < end);
   let inTemplate = false;
   let inSingle = false;
   let inDouble = false;
@@ -6234,6 +6336,21 @@ class Session {
 
   async addImageAttachment(rel) {
     const target = await readTargetFor(this.root, rel, true, this.allowOutsideReads);
+    if (!isImagePath(target.rel)) {
+      throw new AimodeError(
+        `${target.rel} is not a supported image. Use ${[...IMAGE_EXT].join(", ")}.`,
+        2,
+        true
+      );
+    }
+    return this.storeAttachment(target);
+  }
+
+  async addClipboardImage(filePath) {
+    // The user explicitly pasted this file, so a clipboard image may live
+    // outside the workspace even when --workspace-only is set. Keep the normal
+    // symlink and secret-path checks.
+    const target = await readTargetFor(this.root, filePath, true, true);
     if (!isImagePath(target.rel)) {
       throw new AimodeError(
         `${target.rel} is not a supported image. Use ${[...IMAGE_EXT].join(", ")}.`,
@@ -8976,6 +9093,7 @@ const SLASH_COMMANDS = Object.freeze([
   { command: "/read", description: "Read a file or line range", arg: true },
   { command: "/add", description: "Keep a file in the prompt context", arg: true },
   { command: "/image", description: "Attach an image for the next message", arg: true, aliases: ["/img"] },
+  { command: "/paste", description: "Attach a screenshot from the clipboard", aliases: ["/clip"] },
   { command: "/drop", description: "Remove a file from context", arg: true },
   { command: "/files", description: "List attached files" },
   { command: "/diff", description: "Show the last preview" },
@@ -9042,6 +9160,170 @@ function slashCommandMatches(line) {
   );
 }
 
+function isPngBuffer(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 8) return false;
+  return buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+}
+
+async function windowsClipboardImagePaths(outDir) {
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "Add-Type -AssemblyName System.Drawing",
+    "$image = $null",
+    "for ($i = 0; $i -lt 5; $i++) {",
+    "  try {",
+    "    $image = [System.Windows.Forms.Clipboard]::GetImage()",
+    "    break",
+    "  } catch {",
+    "    Start-Sleep -Milliseconds 120",
+    "  }",
+    "}",
+    "if ($null -ne $image) {",
+    '  $name = "clipboard-" + [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".png"',
+    "  $path = Join-Path $env:AIMODE_CLIPBOARD_DIR $name",
+    "  $image.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)",
+    "  $image.Dispose()",
+    '  [Console]::Out.WriteLine("IMAGE" + [char]9 + $path)',
+    "  exit 0",
+    "}",
+    "try {",
+    "  $files = [System.Windows.Forms.Clipboard]::GetFileDropList()",
+    "} catch {",
+    "  $files = @()",
+    "}",
+    "foreach ($file in $files) {",
+    "  if ([System.IO.File]::Exists($file)) {",
+    '    [Console]::Out.WriteLine("FILE" + [char]9 + $file)',
+    "  }",
+    "}"
+  ].join("\n");
+  const result = await execFileAsync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-STA",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-Command",
+      script
+    ],
+    {
+      timeout: 15000,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+      env: { ...process.env, AIMODE_CLIPBOARD_DIR: outDir }
+    }
+  );
+  const paths = [];
+  for (const line of String(result.stdout || "").split(/\r?\n/)) {
+    const match = line.match(/^(?:IMAGE|FILE)\t(.+)$/);
+    if (match) paths.push(match[1].trim());
+  }
+  return paths;
+}
+
+async function macClipboardImagePaths(outDir) {
+  const file = join(
+    outDir,
+    `clipboard-${Date.now()}-${randomUUID().slice(0, 8)}.png`
+  );
+  const escaped = file.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const script = [
+    "try",
+    "  set pngData to the clipboard as «class PNGf»",
+    "on error",
+    '  return ""',
+    "end try",
+    `set outFile to POSIX file "${escaped}"`,
+    "try",
+    "  set fileRef to open for access outFile with write permission",
+    "  set eof fileRef to 0",
+    "  write pngData to fileRef",
+    "  close access fileRef",
+    "on error errMsg",
+    "  try",
+    "    close access outFile",
+    "  end try",
+    '  return ""',
+    "end try",
+    "return outFile"
+  ].join("\n");
+  const result = await execFileAsync("osascript", ["-e", script], {
+    timeout: 15000,
+    maxBuffer: 4 * 1024 * 1024
+  });
+  const path = String(result.stdout || "").trim();
+  return path ? [path] : [];
+}
+
+async function linuxClipboardImagePaths(outDir) {
+  const file = join(
+    outDir,
+    `clipboard-${Date.now()}-${randomUUID().slice(0, 8)}.png`
+  );
+  const candidates = [
+    ["wl-paste", ["--type", "image/png"]],
+    ["xclip", ["-selection", "clipboard", "-t", "image/png", "-o"]]
+  ];
+  for (const [command, args] of candidates) {
+    try {
+      const result = await execFileAsync(command, args, {
+        encoding: "buffer",
+        timeout: 8000,
+        maxBuffer: MAX_IMAGE_BYTES + 1024
+      });
+      const buffer = Buffer.isBuffer(result.stdout)
+        ? result.stdout
+        : Buffer.from(result.stdout || "");
+      if (isPngBuffer(buffer) && buffer.length <= MAX_IMAGE_BYTES) {
+        await writeFile(file, buffer);
+        return [file];
+      }
+    } catch {}
+  }
+  return [];
+}
+
+async function readClipboardImagePaths(outDir) {
+  const directory = outDir || join(tmpdir(), "aimode-clipboard");
+  await mkdir(directory, { recursive: true });
+  let paths = [];
+  try {
+    if (osPlatform() === "win32") paths = await windowsClipboardImagePaths(directory);
+    else if (osPlatform() === "darwin") paths = await macClipboardImagePaths(directory);
+    else paths = await linuxClipboardImagePaths(directory);
+  } catch (error) {
+    throw new AimodeError(`Could not read the clipboard: ${error.message}`);
+  }
+  const unique = [];
+  for (const item of paths) {
+    const absolute = resolve(item);
+    if (!isImagePath(absolute) || unique.includes(absolute)) continue;
+    unique.push(absolute);
+  }
+  return unique;
+}
+
+async function attachClipboardImages(session) {
+  const paths = await readClipboardImagePaths(session.workDir);
+  if (!paths.length) {
+    throw new AimodeError(
+      "Clipboard does not contain an image. Copy a screenshot, or use /image <path>.",
+      2,
+      true
+    );
+  }
+  const added = [];
+  for (const path of paths) {
+    const file = await session.addClipboardImage(path);
+    if (!added.includes(file)) added.push(file);
+  }
+  return added;
+}
+
 function readTerminalLine(question, options = {}) {
   const stdin = process.stdin;
   const stdout = process.stdout;
@@ -9057,6 +9339,7 @@ function readTerminalLine(question, options = {}) {
     let escapeBuffer = "";
     let escapeTimer = null;
     let finished = false;
+    let pasteBusy = false;
     let lastCursorRow = 0;
     const promptWidth = textDisplayWidth(question);
     const columns = () => Math.max(20, Number(stdout.columns) || 80);
@@ -9199,6 +9482,33 @@ function readTerminalLine(question, options = {}) {
       }, 1500);
     }
 
+    function pasteClipboard() {
+      if (finished || pasteBusy) return;
+      if (typeof options.onPaste !== "function") {
+        hint = "Clipboard paste is not available here; use /image <path>";
+        render();
+        return;
+      }
+      pasteBusy = true;
+      resetArm();
+      hint = "reading clipboard image...";
+      render();
+      Promise.resolve()
+        .then(() => options.onPaste())
+        .then((message) => {
+          if (finished) return;
+          hint = message || "clipboard image attached; type a request and press Enter";
+        })
+        .catch((error) => {
+          if (finished) return;
+          hint = `clipboard: ${error.message}`;
+        })
+        .finally(() => {
+          pasteBusy = false;
+          if (!finished) render();
+        });
+    }
+
     function handleChar(char) {
       if (finished) return;
       if (char === "\r" || char === "\n") {
@@ -9267,6 +9577,10 @@ function readTerminalLine(question, options = {}) {
         selected = 0;
         hint = "";
         render();
+        return;
+      }
+      if (char === "\x16") {
+        pasteClipboard();
         return;
       }
       if (char < " ") return;
@@ -9454,7 +9768,7 @@ function printBanner(session) {
     );
   }
   console.log(
-    `  ${dim(glyph.bottom + glyph.rule)} ${dim("/help commands")}  ${dim(glyph.dot)}  ${dim("@file attach")}  ${dim(glyph.dot)}  ${dim("Esc twice to exit")}`
+    `  ${dim(glyph.bottom + glyph.rule)} ${dim("/help commands")}  ${dim(glyph.dot)}  ${dim("@file attach")}  ${dim(glyph.dot)}  ${dim("Ctrl+V screenshot")}  ${dim(glyph.dot)}  ${dim("Esc twice to exit")}`
   );
   console.log();
 }
@@ -9497,6 +9811,7 @@ ${row("/ls [path]", "List a directory (absolute paths allowed)")}
 ${row("/read <path> [a-b]", "Read a file or line range")}
 ${row("/add <path>", "Keep a file in the prompt context")}
 ${row("/image <path>", "Attach an image for the next message")}
+${row("/paste", "Attach a screenshot from the clipboard (Ctrl+V)")}
 ${row("/drop <path>", "Remove it from context")}
 ${row("/files", "List attached files")}
 ${row("/diff", "Show the last preview")}
@@ -9611,6 +9926,14 @@ async function handleCommand(session, line) {
     if (!arg) throw new AimodeError("Usage: /image <path>");
     const added = await session.addImageAttachment(arg);
     uiAction(glyph.arrow, "image attached", blue(added));
+    uiNote("it will be uploaded natively with your next message; use /files to review");
+    return;
+  }
+  if (command === "/paste" || command === "/clip") {
+    const added = await attachClipboardImages(session);
+    for (const file of added) {
+      uiAction(glyph.arrow, "clipboard image attached", blue(file));
+    }
     uiNote("it will be uploaded natively with your next message; use /files to review");
     return;
   }
@@ -9890,7 +10213,13 @@ async function interactive(session) {
     try {
       line = await session.io.ask(`  ${dim(glyph.bar)} ${accent(glyph.arrow + " ")}`, {
         suggestions: true,
-        doubleEscape: true
+        doubleEscape: true,
+        onPaste: async () => {
+          const added = await attachClipboardImages(session);
+          const label =
+            added.length === 1 ? added[0] : `${added.length} clipboard images`;
+          return `attached ${label}; type a request and press Enter`;
+        }
       });
     } catch {
       console.log(`  ${dim(glyph.bottom + glyph.rule)}`);
@@ -10107,6 +10436,8 @@ export {
   repairBrokenTokenWraps,
   repairModuleSpecifierSpaces,
   imagePlaceholderIssues,
+  isPngBuffer,
+  readClipboardImagePaths,
   jsxCommentTransportIssues,
   jsxSyntaxIssues,
   normalizeWriteContent,

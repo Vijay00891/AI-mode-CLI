@@ -26,6 +26,7 @@ import {
   normalizePermissionMode,
   shellLooksCritical,
   imagePlaceholderIssues,
+  isPngBuffer,
   projectWorkflowInfo,
   projectWorkflowText,
   projectVerifyText,
@@ -34,14 +35,23 @@ import {
   commandLooksLikeVerification
 } from "../tools/aimode.mjs";
 
-test("slash menu opens on / and includes compact, new, and image", () => {
+test("slash menu opens on / and includes compact, new, image, and paste", () => {
   const matches = slashCommandMatches("/");
   const names = matches.map((item) => item.command);
   assert.ok(names.includes("/compact"));
   assert.ok(names.includes("/new"));
   assert.ok(names.includes("/image"));
+  assert.ok(names.includes("/paste"));
+  assert.ok(slashCommandMatches("/pa").some((item) => item.command === "/paste"));
+  assert.ok(slashCommandMatches("/cl").some((item) => item.command === "/paste"));
   assert.ok(names.slice(0, 7).includes("/help"));
   assert.equal(SLASH_COMMANDS[0].command, "/help");
+});
+
+test("clipboard PNG detection rejects empty and non-PNG data", () => {
+  assert.equal(isPngBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), true);
+  assert.equal(isPngBuffer(Buffer.from("not an image")), false);
+  assert.equal(isPngBuffer(Buffer.alloc(0)), false);
 });
 
 test("host-only image placeholders are rejected before apply", () => {
@@ -160,6 +170,30 @@ test("literal dollar signs in JSX text are not treated as stripped templates", (
       "const x = <div className={`group ${active ? 'on' : 'off'}`} />;"
     ),
     []
+  );
+});
+
+test("an unrelated JSX syntax error does not create false template errors", () => {
+  assert.deepEqual(
+    templateExpressionIssues(
+      "src/App.jsx",
+      "const x = <div>${price}</div>;\nconst broken = ;"
+    ),
+    []
+  );
+  assert.deepEqual(
+    templateExpressionIssues(
+      "src/App.jsx",
+      "const x = <div>{items.map((item) => <span>${item.price}</span>)}</div>;\nconst broken = ;"
+    ),
+    []
+  );
+  assert.equal(
+    templateExpressionIssues(
+      "src/App.jsx",
+      "const x = <div>{prefix ${suffix}}</div>;\nconst broken = ;"
+    ).length,
+    1
   );
 });
 
