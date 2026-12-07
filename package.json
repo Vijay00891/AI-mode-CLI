@@ -1,6 +1,6 @@
 {
   "name": "aimode-cli",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Local coding CLI backed by Google AI Mode, with MCP tools, skills, permission modes, and safe file edits.",
   "type": "module",
   "bin": {

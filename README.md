@@ -552,12 +552,15 @@ Permission modes control what the agent may do:
 | Mode | Behavior |
 |---|---|
 | `plan` | Read-only. `write`, `edit`, `mkdir`, `move`, `trash`, `apply`, `mcp`, and `shell` are refused. `mcp_list` and `skill` remain available. |
-| `ask` (default) | Writes/edits are staged and applied after approval. `mkdir` and `move` are permitted by the mode but still show a confirmation unless `--yes` is set; `trash`, `shell`, and `mcp` ask first. |
-| `accept-edits` | Workspace writes/edits apply automatically. `mkdir`, `move`, and `trash` are permitted but still confirm unless `--yes`; shell and MCP still ask. |
-| `full` | No approval prompts for writes, filesystem actions, shell, or MCP calls. Path guards still apply. |
+| `manual` (`ask`, default) | Writes/edits are staged and applied after approval. `mkdir` and `move` are permitted by the mode but still show a confirmation unless `--yes` is set; `trash`, `shell`, and `mcp` ask first. |
+| `semi-automatic` (`accept-edits`) | Workspace writes/edits apply automatically. `mkdir` and `move` are automatic; `trash` still asks unless `--yes`; every shell command and MCP call asks first. |
+| `automatic` | Writes, edits, `mkdir`, and `move` apply without prompts. `trash` and MCP ask. Routine shell commands run automatically, but destructive or critical commands (delete, format, `git reset --hard`, force push, piping a download to a shell, and similar) still ask. |
+| `full` (`yolo`) | No approval prompts for writes, filesystem actions, shell, or MCP calls. Path guards still apply. Use this only when you deliberately want no safety prompts. |
 
 Set the mode with `--mode <mode>` or `--plan`, or switch during a session with
-`/mode <mode>`. Two config files are merged, user first, then project:
+`/mode <mode>`. `manual`/`ask`, `semi-automatic`/`accept-edits`, and
+`automatic`/`auto` are accepted aliases. Two config files are merged, user
+first, then project:
 `~/.aimode/config.json` and `<root>/.aimode/config.json`. The project config may
 tighten the user config, but it cannot widen it: a project `mode` or `permission`
 is only accepted when it is at least as restrictive, and deny lists are combined.
@@ -715,7 +718,8 @@ aimode --root C:\Users\HP "create a folder named notes on the desktop"
 
 :: Read-only planning, or auto-apply workspace edits.
 aimode --root C:\Users\HP\project --plan "propose a migration plan for this app"
-aimode --root C:\Users\HP\project --mode accept-edits "rename the submit handler"
+aimode --root C:\Users\HP\project --mode semi-automatic "rename the submit handler"
+aimode --root C:\Users\HP\project --mode automatic "fix the build"
 
 :: Resume the latest session, or a specific one.
 aimode --root C:\Users\HP\project --continue "add the tests we discussed"
@@ -755,6 +759,7 @@ Interactive commands:
 /ls [path]            list a directory (absolute paths allowed)
 /read <path> [a-b]    read a file or line range (absolute paths allowed)
 /add <path>           keep a file in the prompt context (absolute paths allowed)
+/image <path>         attach an image for the next message (native upload)
 /drop <path>          remove it
 /files                list attached files
 /diff                 show the last preview
@@ -765,7 +770,7 @@ Interactive commands:
 /mcp                  show MCP servers and their tools
 /root [dir]           show or change the workspace directory
 /shell [on|off]       show or toggle agent shell access
-/mode [mode]          show or change plan/ask/accept-edits/full
+/mode [mode]          show or change manual/semi-automatic/automatic/plan/full
 /sessions             list saved sessions for this workspace
 /resume <id>          resume a saved session
 /new                  start a new session
@@ -800,7 +805,9 @@ building the tree and when running `glob` and `grep`, so ignored directories and
 generated files stay out of the prompt unless you name them directly.
 
 `@path` in a request attaches that file. Image files use the same native upload
-path as `--image`; the first upload is cached by content hash and later steps
+path as `--image`. You can also attach one explicitly with `/image <path>` (or
+`/img`), which validates the extension and 20 MB size limit before adding it;
+the next message uploads it. The first upload is cached by content hash and later steps
 ask `/async/folwr` with the existing image context, so the browser composer is
 not driven again. Image mode uses the same full action set as text mode,
 including `stat`, `glob`, `grep`, `mkdir`, `move`, and `trash`, and includes the
@@ -1058,13 +1065,13 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `edit-ask` instruction file refused | it is a secret path, invalid UTF-8/UTF-16, contains NUL bytes or a private key, or exceeds 4,000 characters |
 | `aimode` says the file must be read first | let the agent read the current file, or ask you to; a line-range read is enough for a targeted edit, but the full-file hash must still match. A complete `write` needs a complete read |
 | `aimode` refuses a write or edit outside the workspace | outside writes are opt-in. Switch with `/root "C:\path"` or `cd "C:\path"`, or restart with `--root`; to allow an absolute path outside the root, add `--allow-outside-writes` (and do not use `--workspace-only`) |
-| `aimode` will not create or move a folder | check the permission mode with `/status` or `/mode`. `plan` refuses mutations. In `ask` or `accept-edits`, `mkdir`/`move` are permitted but still need confirmation (use `--yes` for a non-interactive run); `trash` and overwrite moves always confirm unless the mode is `full`. `denyPaths`/`permissions` in `.aimode/config.json` can also block it |
+| `aimode` will not create or move a folder | check the permission mode with `/status` or `/mode`. `plan` refuses mutations. In `manual`/`ask` or `semi-automatic`/`accept-edits`, `mkdir`/`move` are permitted but still need confirmation (use `--yes` for a non-interactive run); `trash` and overwrite moves always confirm unless the mode is `full`. `automatic` applies `mkdir`/`move` directly. `denyPaths`/`permissions` in `.aimode/config.json` can also block it |
 | `aimode` created a folder but you cannot find it | read the `fsActions` block in `--json` output or the `mkdir` result. A relative path is under the workspace root; an absolute path is reported as `target`. A shell `echo` is not evidence and is rejected before `done` |
 | `aimode` says a path already exists | `move` refuses to overwrite by default. Set `"overwrite": true` only when replacing the destination is intended and approve the prompt |
 | `aimode` deleted a file | `trash` moves it to `%LOCALAPPDATA%\aimode\trash` (or `~/.aimode/trash`); the result includes `trashPath`. Move it back manually. Shell commands can delete permanently if you enabled shell |
 | `--continue` says no saved session | the transcript directory is per workspace. Run one request there first, or pass `--root` to the workspace that owns the session. `/sessions` lists them |
 | `--resume <id>` cannot find the session | the id may belong to another workspace. Start `aimode` with that workspace's `--root`, then use `/resume <id>` or `--resume <id>` |
-| a project `.aimode/config.json` seems ignored | a project config can only tighten the user config. `plan`/`ask`/`accept-edits`/`full` and per-tool permissions are merged toward the stricter value; deny lists are combined |
+| a project `.aimode/config.json` seems ignored | a project config can only tighten the user config. `plan`/`manual`/`semi-automatic`/`automatic`/`full` and per-tool permissions are merged toward the stricter value; deny lists are combined |
 | `/root` changes the folder but `--continue` misses later turns | fixed in 0.10.4: switching workspaces now rebinds the JSONL session file under the new workspace and reloads its config |
 | the agent stops after re-reading existing files | fixed in 0.10.5: repeated reads are no longer a stop condition, and the default 32,000-character prompt keeps a small multi-file set in context |
 | project rules are ignored | put them in `<root>/AIMODE.md`, `<root>/AGENTS.md`, or `~/.aimode/AGENTS.md`. They are clipped to the 32k prompt budget; `/status` shows context size. `.gitignore` filters discovery, so a file ignored there may not appear in the tree or `glob` |
@@ -1073,13 +1080,14 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `aimode` should not read or write outside the project | add `--workspace-only` (or set `AIMODE_WORKSPACE_ONLY=1`) to restrict reads, staged writes, and typed filesystem actions to the workspace |
 | `aimode` prompt is too large | attach fewer files, read a line range, run `/compact`, or raise `--max-prompt-chars` (default 32,000; the direct route is URL-limited) |
 | MCP server is unavailable | check `mcp` in `~/.aimode/config.json`, run `/mcp` for the startup error, and verify the command works in a terminal. A project config can only add servers when `allowProjectMcp` is true in the user config |
-| MCP tool call is refused | `plan` denies `mcp`; `ask`/`accept-edits` prompt unless `--yes` is set. Set `permissions.mcp` to `allow` only for servers you trust |
+| MCP tool call is refused | `plan` denies `mcp`; `manual`/`semi-automatic`/`automatic` prompt unless `--yes` is set. Set `permissions.mcp` to `allow` only for servers you trust |
 | `/skills` finds nothing | put `SKILL.md` under `<workspace>/.aimode/skills/<name>/`, `<workspace>/.opencode/skills/<name>/`, or `~/.aimode/skills/<name>/`; check the frontmatter name and description |
 | `aimode` shows only the start of a very large file | complete writes and reads are unlimited by default, but one prompt is not: the beginning is shown with a warning, and a line-range read replaces it in context. Use a targeted `edit` for a localized change; add `--max-file-chars` only if you want your own size guard |
 | `aimode` replies “no response available for this search” | Google returned its soft failure instead of an action; `aimode` retries the same step once. If it repeats, refresh `https://www.google.com` in the dedicated Chrome window and rerun |
 | `aimode` is asked what model it uses | answered locally, with no Google call: it sends prompts to Google AI Mode (add `--pro` for Pro) and does not run a local model |
 | `aimode` staged files still fail validation | the agent retried three times; fix the reported line, tag, or CSS block, or use `--no-check` for JSONC/unusual syntax. JSX/TSX is parsed with Babel before apply. Nothing was applied |
 | `aimode` generated JSX has `{/ comment /}`, missing arrays, or `from 'react '` | AI Mode renders Markdown emphasis and citation markers. The CLI now asks the agent to encode `*`, `[`, and `]`, repairs stripped JSX comment asterisks and trailing import-specifier spaces, and re-parses JSX before apply. Restart `aimode`, verify `aimode --version`, and rerun the request |
+| `aimode` wrote `unsplash.com` or another placeholder instead of images | 0.12.0 tells the agent never to use bare placeholder image values. Ask for local SVG artwork, verified direct image URLs, or a shell download; with shell disabled the agent can still create real local SVGs. Use `/image <path>` to give the agent a reference image. `--image` and `/image` attach an image to the agent's next message; they do not generate one |
 | `aimode` wrote code but no files appeared | the agent stopped before `done`. Its complete staged files are previewed; answer `y` to apply them anyway, use `--yes`, or rerun with a more specific request. Invalid JS/JSON/HTML/CSS gets up to three automatic repair turns first |
 | generated HTML is missing all closing tags or the page is blank | this was an AI Mode transport issue fixed in 0.5.0. Restart `aimode`, verify `aimode --version`, and rerun the request. The agent now encodes tags as `\u003c`/`\u003e`, rejects unbalanced HTML, and reviews the staged files before apply |
 | generated CSS contains `}\ n` | 0.5.0 recognizes this transport artifact and restores the newline automatically; if it still appears, rerun the request so the file is staged again |
