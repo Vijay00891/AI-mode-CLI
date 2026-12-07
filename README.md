@@ -804,12 +804,16 @@ Interactive commands:
 
 Sessions are durable. Every run appends to a JSONL transcript at
 `~/.aimode/projects/<workspace>-<hash>/<session-id>.jsonl`. Each line is a
-`session_meta`, `user`, `result`, or `error` event. `--continue` resumes the
-latest session for the workspace; `--resume <id>` picks one. `/sessions` lists
-them, `/resume <id>` switches, and `/new` starts a fresh one. A resumed run
-injects the last eight completed requests and summaries into the prompt, so the
-agent has continuity without replaying every tool call. Transcripts stay local;
-Google never receives the session file.
+`session_meta`, `user`, `pending`, `pending_cleared`, `result`, or `error`
+event. `--continue` resumes the latest session for the workspace; `--resume <id>`
+picks one. `/sessions` lists them, `/resume <id>` switches, and `/new` starts a
+fresh one. A resumed run injects the last eight completed requests and summaries
+into the prompt, so the agent has continuity without replaying every tool call.
+If a turn stops early (usage limit, transport failure, cancellation, or three
+failed validations), its plan, action history, and staged files are saved as a
+pending task. Type `continue` (or `resume`) to restore them and finish the same
+task instead of starting a blank turn. Transcripts stay local; Google never
+receives the session file.
 
 There is no full chat replay to compact in the OpenCode sense. Each AI Mode step
 is stateless: the CLI rebuilds one bounded prompt from the latest tool result,
@@ -883,10 +887,15 @@ automatically.
 
 Staged JavaScript, JSON, HTML structure, linked CSS/JS paths, and CSS braces are
 validated before applying. Root-relative URLs such as Vite's `/src/main.jsx`
-resolve from the workspace root, not the filesystem root. If validation fails,
+resolve from the workspace root, not the filesystem root. Scheme-qualified URLs,
+protocol-relative URLs, and bare web hosts such as `fonts.googleapis.com` or
+`gstatic.com` (including preconnect/dns-prefetch hints) are treated as external
+and are not checked as missing local files. If validation fails,
 the CLI feeds the error back to the agent instead of aborting: the agent can fix
 the reported file with a complete write or a targeted edit and call `done` again. After three failed
-validations the request stops without applying anything. If the agent stops
+validations the request stops without applying anything. The pending task is
+saved, so typing `continue` resumes it with the same plan and staged files.
+If the agent stops
 before `done` (step cap, transport failure, or a no-progress guard), staged files
 are validated and previewed. If validation fails, the CLI sends the error back
 to the agent for up to three repair turns and asks it to fix the reported file.
@@ -1095,6 +1104,7 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `aimode` says a path already exists | `move` refuses to overwrite by default. Set `"overwrite": true` only when replacing the destination is intended and approve the prompt |
 | `aimode` deleted a file | `trash` moves it to `%LOCALAPPDATA%\aimode\trash` (or `~/.aimode/trash`); the result includes `trashPath`. Move it back manually. Shell commands can delete permanently if you enabled shell |
 | `--continue` says no saved session | the transcript directory is per workspace. Run one request there first, or pass `--root` to the workspace that owns the session. `/sessions` lists them |
+| typing `continue` starts a blank turn or forgets the plan | fixed in 0.12.1: an interrupted turn saves its request, plan, action history, and staged files. Type `continue` (or `resume`) in the same session, or restart with `--continue` and then type `continue`. A new unrelated request discards the old checkpoint |
 | `--resume <id>` cannot find the session | the id may belong to another workspace. Start `aimode` with that workspace's `--root`, then use `/resume <id>` or `--resume <id>` |
 | a project `.aimode/config.json` seems ignored | a project config can only tighten the user config. `plan`/`manual`/`semi-automatic`/`automatic`/`full` and per-tool permissions are merged toward the stricter value; deny lists are combined |
 | `/root` changes the folder but `--continue` misses later turns | fixed in 0.10.4: switching workspaces now rebinds the JSONL session file under the new workspace and reloads its config |
@@ -1110,8 +1120,10 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `aimode` shows only the start of a very large file | complete writes and reads are unlimited by default, but one prompt is not: the beginning is shown with a warning, and a line-range read replaces it in context. Use a targeted `edit` for a localized change; add `--max-file-chars` only if you want your own size guard |
 | `aimode` replies “no response available for this search” | Google returned its soft failure instead of an action; `aimode` retries the same step once. If it repeats, refresh `https://www.google.com` in the dedicated Chrome window and rerun |
 | `aimode` is asked what model it uses | answered locally, with no Google call: it sends prompts to Google AI Mode (add `--pro` for Pro) and does not run a local model |
-| `aimode` staged files still fail validation | the agent retried three times; fix the reported line, tag, or CSS block, or use `--no-check` for JSONC/unusual syntax. JSX/TSX is parsed with Babel before apply. Nothing was applied |
-| `aimode` reports `${...}` on lines that are valid JSX | restart the CLI and check `aimode --version`; versions before 0.12.0 flagged literal dollars in JSX text. 0.12.0 uses Babel `JSXText` ranges, and when an unrelated syntax error prevents Babel it reports that real parse error instead of guessing about every `${...}` |
+| `aimode` says the request asked to delete a path but nothing was deleted | 0.12.1 ignores pronoun targets such as “remove it.and redesign …” instead of treating `it.and` as a filename. Re-run the request. Real path deletions still require a verified `trash`, `move`, or `stat` |
+| `aimode` reports a Google Fonts or CDN host as a missing local file | fixed in 0.12.1: bare hosts and connection hints such as `<link rel="preconnect" href="googleapis.com">` are treated as external. Real local filenames such as `favicon.ico` are still checked |
+| `aimode` staged files still fail validation | the agent retried three times; fix the reported line, tag, or CSS block, or use `--no-check` for JSONC/unusual syntax. JSX/TSX is parsed with Babel before apply. Nothing was applied; typing `continue` resumes with the staged files and validation error |
+| `aimode` reports `${...}` on lines that are valid JSX | restart the CLI and check `aimode --version`; versions before 0.12.0 flagged literal dollars in JSX text. 0.12.0 uses Babel `JSXText` ranges, and when an unrelated syntax error prevents Babel it reports that real parse error instead of guessing about every `${...}`. If the report is on real JavaScript, AI Mode removed the backticks from a template literal; 0.12.1 tells the model to prefer quotes plus string concatenation, and typing `continue` resumes the failed rewrite |
 | `aimode` generated JSX has `{/ comment /}`, missing arrays, or `from 'react '` | AI Mode renders Markdown emphasis and citation markers. The CLI now asks the agent to encode `*`, `[`, and `]`, repairs stripped JSX comment asterisks and trailing import-specifier spaces, and re-parses JSX before apply. Restart `aimode`, verify `aimode --version`, and rerun the request |
 | `aimode` wrote `unsplash.com` or another placeholder instead of images | 0.12.0 tells the agent never to use bare placeholder image values and rejects host-only image sources such as `src="unsplash.com"` during staged-file validation, so the agent gets an actionable error instead of applying broken images. Ask for local SVG artwork, verified direct image URLs, or a shell download; with shell disabled the agent can still create real local SVGs. Use `/image <path>` to give the agent a reference image. `--image` and `/image` attach an image to the agent's next message; they do not generate one |
 | `Ctrl+V` does not attach a screenshot | some terminals consume `Ctrl+V` before the CLI sees it. Run `/paste` (or `/clip`) instead. On Windows the CLI reads a clipboard bitmap, or image files copied in Explorer; on macOS it converts the clipboard to PNG; on Linux it tries `wl-paste` and `xclip`. Use `/image <path>` if no clipboard tool is available |

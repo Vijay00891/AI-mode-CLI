@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 
 import {
@@ -27,6 +27,12 @@ import {
   shellLooksCritical,
   imagePlaceholderIssues,
   isPngBuffer,
+  isContinuationRequest,
+  referencedAssetIssues,
+  isExternalReference,
+  isBareExternalReference,
+  detectFsExpectation,
+  Session,
   projectWorkflowInfo,
   projectWorkflowText,
   projectVerifyText,
@@ -539,5 +545,133 @@ test("Java projects get Maven or Gradle commands instead of npm", async () => {
     assert.ok(commandLooksLikeVerification("gradlew.bat test", info));
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("continue and resume are recognized as interrupted-task commands", () => {
+  for (const value of [
+    "continue",
+    "Continue.",
+    "resume",
+    "go on",
+    "keep going",
+    "carry on",
+    "pick up where you left off",
+    "where were we?"
+  ]) {
+    assert.equal(isContinuationRequest(value), true, value);
+  }
+  for (const value of [
+    "continue the existing design but make it darker",
+    "resume the migration in the other branch",
+    "add a continue button",
+    ""
+  ]) {
+    assert.equal(isContinuationRequest(value), false, value);
+  }
+});
+
+test("remove it.and redesign is not mistaken for deleting a file", () => {
+  const request =
+    "at the hero section there is text on the image, remove it.and redesign the landing page";
+  const expectation = detectFsExpectation(request);
+  assert.equal(expectation.trash, false);
+  assert.equal(expectation.move, false);
+  assert.equal(expectation.folder, false);
+  assert.equal(expectation.trashPath, "");
+  // Real path deletions must still be detected.
+  assert.equal(detectFsExpectation("remove old-logo.png").trash, true);
+  assert.equal(detectFsExpectation("delete src/temp.js").trash, true);
+});
+
+test("external font and CDN links are not treated as missing local files", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aimode-refs-"));
+  try {
+    const change = {
+      rel: "index.html",
+      target: join(root, "index.html"),
+      newText: [
+        '<link rel="preconnect" href="https://fonts.googleapis.com" />',
+        '<link rel="preconnect" href="fonts.gstatic.com" crossorigin />',
+        '<link rel="dns-prefetch" href="googleapis.com" />',
+        '<link rel="stylesheet" href="fonts.googleapis.com/css2?family=Inter" />',
+        '<link rel="icon" href="favicon.ico" />'
+      ].join("\n")
+    };
+    const staged = new Map([[change.rel, change]]);
+    const before = await referencedAssetIssues(change, root, staged);
+    assert.equal(before.length, 1);
+    assert.match(before[0], /favicon\.ico/);
+
+    await writeFile(join(root, "favicon.ico"), "icon");
+    assert.deepEqual(await referencedAssetIssues(change, root, staged), []);
+    assert.equal(isExternalReference("https://fonts.googleapis.com"), true);
+    assert.equal(isBareExternalReference("fonts.googleapis.com/css2", "stylesheet"), true);
+    assert.equal(isBareExternalReference("googleapis.com", "preconnect"), true);
+    assert.equal(isBareExternalReference("favicon.ico", "icon"), false);
+    assert.equal(isBareExternalReference("./images/hero.jpg", ""), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an interrupted task persists its plan and staged file for continue", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aimode-resume-"));
+  const workDir = await mkdtemp(join(tmpdir(), "aimode-resume-work-"));
+  let sessionDir = "";
+  try {
+    await writeFile(join(root, "app.js"), "const value = 1;\n", "utf8");
+    const options = { workspaceOnly: true, config: {} };
+    const first = new Session(root, options, workDir, null);
+    await first.startSession();
+    sessionDir = dirname(first.sessionFile);
+    await first.readForAgent("app.js");
+    await first.stageWrite("app.js", "const value = 2;\n");
+    first.activeTask = {
+      request: "change the value to 2",
+      plan: ["read app.js", "stage the new value"],
+      actionHistory: ["read app.js", "staged app.js"],
+      userAnswers: [],
+      latest: "staged app.js; validation pending",
+      steps: 3,
+      appliedChanges: []
+    };
+    const saved = await first.savePendingTask("Google AI Mode usage limit reached");
+    assert.ok(saved);
+    assert.equal(first.pendingTask.request, "change the value to 2");
+
+    const second = new Session(root, options, workDir, null);
+    const info = await second.resumeSession(first.id);
+    assert.equal(info.resumed, true);
+    assert.ok(second.pendingTask);
+    assert.equal(second.pendingTask.request, "change the value to 2");
+    assert.deepEqual(second.pendingTask.plan, ["read app.js", "stage the new value"]);
+    assert.match(second.pendingTask.message, /usage limit/i);
+
+    const restored = await second.restorePendingTask(second.pendingTask);
+    assert.equal(restored.restored, 1);
+    assert.deepEqual(restored.skipped, []);
+    const [change] = [...second.staged.values()];
+    assert.equal(change.rel, "app.js");
+    assert.equal(change.newText, "const value = 2;\n");
+
+    // A completed turn clears the checkpoint so a later "continue" does not
+    // resurrect an old task.
+    await second.finishTurn({
+      request: "change the value to 2",
+      summary: "done",
+      steps: 4,
+      changes: [],
+      incomplete: false
+    });
+    assert.equal(second.pendingTask, null);
+
+    const third = new Session(root, options, workDir, null);
+    await third.resumeSession(first.id);
+    assert.equal(third.pendingTask, null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
+    if (sessionDir) await rm(sessionDir, { recursive: true, force: true });
   }
 });

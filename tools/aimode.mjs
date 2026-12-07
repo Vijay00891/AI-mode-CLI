@@ -52,7 +52,7 @@ const execFileAsync = promisify(execFile);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIRECT = join(SCRIPT_DIR, "direct-ask.mjs");
 const DEFAULT_BROWSER = join(SCRIPT_DIR, "browser-ask.mjs");
-const VERSION = "0.12.0";
+const VERSION = "0.12.1";
 const MIN_PROMPT_CHARS = 4000;
 const MAX_IMAGE_PROMPT_CHARS = 8192;
 // AI Mode answers image threads more reliably when the first sentence is a
@@ -4825,7 +4825,7 @@ ${projectSetup ? `${PROJECT_SETUP_RULES}\n` : ""}- Inspect the attached image(s)
 ${IMAGE_WORKFLOW_RULES}
 ${accessRule}
 ${shellRule}
-- TRANSPORT SAFETY: encode every less-than sign as \\u003c, every greater-than sign as \\u003e, every backtick as \\u0060, every asterisk as \\u002a, every opening square bracket as \\u005b, and every closing square bracket as \\u005d inside content, old, and new. The CLI decodes them. Never place raw HTML tags, raw backticks, raw asterisks, or raw square brackets in those strings; this applies to JavaScript, Python, Java, HTML, CSS, and every other source file. JavaScript template literals must be written with \\u0060 delimiters and JSX comments must use \\u002a for both asterisks.
+- TRANSPORT SAFETY: encode every less-than sign as \\u003c, every greater-than sign as \\u003e, every backtick as \\u0060, every asterisk as \\u002a, every opening square bracket as \\u005b, and every closing square bracket as \\u005d inside content, old, and new. The CLI decodes them. Never place raw HTML tags, raw backticks, raw asterisks, or raw square brackets in those strings; this applies to JavaScript, Python, Java, HTML, CSS, and every other source file. JavaScript template literals must be written with \\u0060 delimiters and JSX comments must use \\u002a for both asterisks. Prefer ordinary quotes and string concatenation over template literals whenever the result is equivalent: this removes the most common failure mode after transport stripping.
 - The CLI validates staged syntax and linked assets before applying. Fix reported problems with a targeted edit or a valid complete write.
 - Do not claim a file was changed until the CLI reports that the diff was applied.
 - Use ask only for a specific blocking decision. When the user answers, use the answer and never repeat the question. When finished, call done.`;
@@ -5061,7 +5061,7 @@ ${skillsText ? `- Skills are optional local workflows. Load one with the skill a
 - Do not list the same directory repeatedly; its listing is already in "Latest tool result" or the workspace tree.
 - You may stage a file more than once, but each revision must be materially different. Once it is staged, move on to apply and verification.
 - If the user says an element is missing, the page is blank/broken, or asks you to review, first find the actual cause. Check that HTML tags are closed, that the linked CSS/JS files exist, and that IDs/classes used by JavaScript exist in the HTML. Never fix a UI report by rewriting the same file with identical content.
-- TRANSPORT SAFETY: Google AI Mode deletes raw HTML tags, Markdown backticks, and Markdown-sensitive punctuation from replies before the CLI can read them. In every "content", "old", and "new" string, encode each less-than sign as \\u003c, each greater-than sign as \\u003e, each backtick as \\u0060, each asterisk as \\u002a, each opening square bracket as \\u005b, and each closing square bracket as \\u005d. The CLI decodes these back to <, >, \\u0060, *, [, and ] before matching or writing. Example content fragment: \\u003cdiv class=\\"box\\"\\u003eHi\\u003c/div\\u003e, \\u0060Hello \\u0024{name}\\u0060, and a JSX comment \\u007b\\u002f\\u002a note \\u002a\\u002f\\u007d. Apply this to HTML, CSS, JavaScript, JSX, TypeScript, Python, Java, and any other source file. Never place raw HTML tags, raw backticks, raw asterisks, or raw square brackets inside content, old, or new.
+- TRANSPORT SAFETY: Google AI Mode deletes raw HTML tags, Markdown backticks, and Markdown-sensitive punctuation from replies before the CLI can read them. In every "content", "old", and "new" string, encode each less-than sign as \\u003c, each greater-than sign as \\u003e, each backtick as \\u0060, each asterisk as \\u002a, each opening square bracket as \\u005b, and each closing square bracket as \\u005d. The CLI decodes these back to <, >, \\u0060, *, [, and ] before matching or writing. Example content fragment: \\u003cdiv class=\\"box\\"\\u003eHi\\u003c/div\\u003e, \\u0060Hello \\u0024{name}\\u0060, and a JSX comment \\u007b\\u002f\\u002a note \\u002a\\u002f\\u007d. Apply this to HTML, CSS, JavaScript, JSX, TypeScript, Python, Java, and any other source file. Never place raw HTML tags, raw backticks, raw asterisks, or raw square brackets inside content, old, or new. Prefer ordinary quotes and string concatenation over JavaScript template literals whenever the result is equivalent; fewer backticks means fewer transport failures.
 - Use ask only when a specific missing decision blocks all progress. If the request is vague or is only a greeting, inspect the workspace and explain what you found through done.summary instead of asking a generic "How can I help?" question.
 - When the user answers, use that answer. Never repeat a question that is already answered in "User answers in this request".
 - A write must contain the complete file. An edit must contain the exact existing old text and the complete replacement for that span. Never send a diff, a partial file, an ellipsis, or "rest unchanged".
@@ -5563,7 +5563,8 @@ function templateExpressionIssues(rel, text) {
         if (isJsxText(lineStart + index)) continue;
         issues.push(
           `${rel}:${lineIndex + 1}: template expression \${...} is outside a string or template literal. ` +
-            "AI Mode may have removed the surrounding backticks; encode each backtick as \\u0060 in content."
+            "AI Mode may have removed the surrounding backticks. Rewrite this expression without a template literal " +
+            "(use ordinary quotes and string concatenation), or encode each backtick as \\u0060 in content."
         );
         break;
       }
@@ -5758,6 +5759,22 @@ function isExternalReference(value) {
   return /^(?:[a-z][a-z0-9+.-]*:|\/\/|#|data:|mailto:|tel:)/i.test(value);
 }
 
+// Bare web hosts are common in font and CDN tags, for example
+// href="fonts.googleapis.com/css2" on a preconnect/stylesheet link. They are
+// not local files. Keep ordinary names such as favicon.ico local: a bare host
+// only counts as external when it carries a path/query or the tag is an
+// explicit connection hint. Scheme-qualified URLs are handled above.
+function isBareExternalReference(value, rel) {
+  const text = String(value || "");
+  if (!text) return false;
+  if (/^(?:[A-Za-z]:[\\/]|\.{1,2}[\\/])/.test(text)) return false;
+  const match = text.match(/^((?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?:[/?#].*)?$/i);
+  if (!match) return false;
+  const remainder = text.slice(match[1].length);
+  if (remainder) return true;
+  return /\b(?:preconnect|dns-prefetch|modulepreload)\b/i.test(String(rel || ""));
+}
+
 async function referencedAssetIssues(change, workDir, staged) {
   const issues = [];
   const text = change.newText;
@@ -5776,7 +5793,13 @@ async function referencedAssetIssues(change, workDir, staged) {
     );
     if (!attrMatch) continue;
     const value = String(attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? "").trim();
-    if (!value || isExternalReference(value)) continue;
+    const relMatch = raw.match(
+      /\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
+    );
+    const relValue = String(relMatch?.[1] ?? relMatch?.[2] ?? relMatch?.[3] ?? "");
+    if (!value || isExternalReference(value) || isBareExternalReference(value, relValue)) {
+      continue;
+    }
     const cleanValue = value.split(/[?#]/)[0];
     if (!cleanValue) continue;
     // A root-relative web path such as Vite's /src/main.jsx means the project
@@ -5854,7 +5877,7 @@ async function validateStaged(staged, workDir, noCheck, root = workDir) {
       ? "\nTransport note: Google AI Mode may have removed raw HTML tags, backticks, asterisks, or square brackets from your last reply. " +
         "In the next write, encode every < as \\u003c, every > as \\u003e, every backtick as \\u0060, " +
         "every * as \\u002a, every [ as \\u005b, and every ] as \\u005d inside content, old, and new; " +
-        "the CLI decodes them back."
+        "the CLI decodes them back. Prefer ordinary quotes and string concatenation over template literals."
       : "";
   const headline = clip(issues[0], 320);
   throw new AimodeError(
@@ -6100,6 +6123,8 @@ class Session {
     this.lastApply = null;
     this.lastPreview = null;
     this.staged = new Map();
+    this.pendingTask = null;
+    this.activeTask = null;
     this.allowOutsideReads = options.workspaceOnly !== true;
     this.allowOutsideWrites =
       options.allowOutsideWrites === true && options.workspaceOnly !== true;
@@ -6134,6 +6159,8 @@ class Session {
     this.createdAt = new Date().toISOString();
     this.sessionFile = join(dir, `${this.id}.jsonl`);
     this.completed = [];
+    this.pendingTask = null;
+    this.activeTask = null;
     await this.appendEvent({
       type: "session_meta",
       id: this.id,
@@ -6183,6 +6210,49 @@ class Session {
       summary: event.summary || "",
       files: Array.isArray(event.files) ? event.files : []
     }));
+    // Restore an interrupted turn. A pending event carries plan, staged file
+    // contents, and action history. Older sessions only have an unanswered
+    // user/error event, so fall back to its request and message.
+    let pending = null;
+    let resolvedAt = -1;
+    let lastUser = null;
+    let lastError = null;
+    events.forEach((event, index) => {
+      if (event.type === "pending") {
+        pending = event;
+        resolvedAt = -1;
+      } else if (event.type === "result" || event.type === "pending_cleared") {
+        pending = null;
+        resolvedAt = index;
+      } else if (event.type === "error") {
+        lastError = { event, index };
+      } else if (event.type === "user" && event.request) {
+        lastUser = { event, index };
+      }
+    });
+    if (!pending && lastError && lastError.index > resolvedAt) {
+      pending = {
+        request: lastError.event.request || "",
+        message: lastError.event.message || "",
+        plan: [],
+        actionHistory: [],
+        userAnswers: [],
+        staged: [],
+        appliedChanges: []
+      };
+    } else if (!pending && lastUser && lastUser.index > resolvedAt) {
+      pending = {
+        request: lastUser.event.request || "",
+        message: "",
+        plan: [],
+        actionHistory: [],
+        userAnswers: [],
+        staged: [],
+        appliedChanges: []
+      };
+    }
+    this.pendingTask = pending;
+    this.activeTask = null;
     return {
       id: this.id,
       file: found.file,
@@ -6226,11 +6296,151 @@ class Session {
     if (result.steps > 0 && !result.incomplete) {
       this.completed.push({ request: result.request || "", summary: result.summary || "", files });
       if (this.completed.length > 8) this.completed.shift();
+      await this.clearPendingTask();
+    }
+  }
+
+  serializePendingStaged() {
+    const changes = [];
+    let totalChars = 0;
+    const cap = 4 * 1024 * 1024;
+    for (const change of this.staged.values()) {
+      const newText = String(change.newText ?? "");
+      const base = {
+        rel: change.rel,
+        isNew: Boolean(change.isNew),
+        mode: change.mode,
+        bom: Boolean(change.bom),
+        eol: change.eol || "\n",
+        originalHash: hashBytes(change.originalBytes || Buffer.alloc(0))
+      };
+      if (totalChars + newText.length > cap) {
+        changes.push({
+          ...base,
+          contentUnavailable: true
+        });
+        continue;
+      }
+      totalChars += newText.length;
+      changes.push({ ...base, newText });
+    }
+    return changes;
+  }
+
+  async savePendingTask(message = "") {
+    const task = this.activeTask;
+    if (!task) return null;
+    const snapshot = {
+      request: String(task.request || ""),
+      plan: Array.isArray(task.plan) ? [...task.plan] : [],
+      actionHistory: Array.isArray(task.actionHistory)
+        ? task.actionHistory.slice(-60)
+        : [],
+      userAnswers: Array.isArray(task.userAnswers)
+        ? task.userAnswers.slice(-20)
+        : [],
+      latest: String(task.latest || ""),
+      steps: Number(task.steps) || 0,
+      appliedChanges: Array.isArray(task.appliedChanges) ? [...task.appliedChanges] : [],
+      message: clip(String(message || ""), 2000),
+      // Runtime values, used when the user continues in this same process.
+      staged: [...this.staged.values()]
+    };
+    this.pendingTask = snapshot;
+    await this.appendEvent({
+      type: "pending",
+      request: snapshot.request,
+      plan: snapshot.plan,
+      actionHistory: snapshot.actionHistory,
+      userAnswers: snapshot.userAnswers,
+      latest: snapshot.latest,
+      steps: snapshot.steps,
+      appliedChanges: snapshot.appliedChanges,
+      message: snapshot.message,
+      staged: this.serializePendingStaged()
+    });
+    return snapshot;
+  }
+
+  async restorePendingTask(task) {
+    if (!task) return { restored: 0, skipped: [] };
+    const restored = new Map();
+    const skipped = [];
+    for (const item of task.staged || []) {
+      if (item?.newBytes) {
+        // Already a live staged change from this process.
+        restored.set(item.key, item);
+        continue;
+      }
+      if (!item?.rel || item.contentUnavailable) {
+        if (item?.rel) skipped.push(`${item.rel} (content was too large to save)`);
+        continue;
+      }
+      try {
+        const target = await targetFor(
+          this.root,
+          item.rel,
+          false,
+          this.allowOutsideWrites
+        );
+        if (item.isNew) {
+          if (target.exists) {
+            skipped.push(`${item.rel} (already exists on disk)`);
+            continue;
+          }
+        } else {
+          if (!target.exists) {
+            skipped.push(`${item.rel} (file is missing)`);
+            continue;
+          }
+          const current = await readFileBytes(target.target, target.rel);
+          const expected = String(item.originalHash || "");
+          if (expected && hashBytes(current.bytes) !== expected) {
+            skipped.push(`${item.rel} (file changed while the task was interrupted)`);
+            continue;
+          }
+        }
+        const existing =
+          item.isNew ? null : await readFileBytes(target.target, target.rel);
+        const newText = String(item.newText ?? "");
+        const newBytes = Buffer.from(newText, "utf8");
+        restored.set(target.key, {
+          rel: target.rel,
+          target: target.target,
+          key: target.key,
+          isNew: Boolean(item.isNew),
+          mode: item.mode || existing?.mode,
+          originalBytes: existing?.bytes || Buffer.alloc(0),
+          originalText: existing?.content || "",
+          newBytes,
+          newText,
+          bom: Boolean(item.bom ?? existing?.bom),
+          eol: item.eol || existing?.eol || "\n"
+        });
+      } catch (error) {
+        skipped.push(`${item.rel} (${error.message})`);
+      }
+    }
+    this.staged = restored;
+    return { restored: restored.size, skipped };
+  }
+
+  async clearPendingTask() {
+    const hadPending = Boolean(this.pendingTask) || Boolean(this.activeTask);
+    this.activeTask = null;
+    this.pendingTask = null;
+    if (hadPending && this.sessionFile) {
+      await this.appendEvent({ type: "pending_cleared" });
     }
   }
 
   async recordError(request, message) {
-    await this.appendEvent({ type: "error", request: String(request || ""), message: String(message || "") });
+    await this.appendEvent({
+      type: "error",
+      request: String(request || ""),
+      message: String(message || "")
+    });
+    return this.savePendingTask(message);
   }
 
   permission(tool) {
@@ -7141,8 +7351,14 @@ function detectFsExpectation(request) {
   );
   const target = mutation && (mutation[2] || mutation[3] || mutation[4] || mutation[5]);
   const after = mutation ? text.slice(mutation.index, mutation.index + 120) : "";
+  // "remove it.and redesign ..." is natural language with a missing space, not
+  // a request to delete a file named "it.and". Pronouns are never paths.
+  const pronounTarget =
+    Boolean(target) &&
+    /^(?:it|this|that|them|these|those|him|her|its|their)(?:[.:;,!?]|$)/i.test(target);
   const pathLike = Boolean(
     target &&
+      !pronounTarget &&
       (mutation[2] ||
         mutation[3] ||
         mutation[4] ||
@@ -7182,6 +7398,21 @@ function fsExpectationPending(expectation) {
   );
 }
 
+// A short "continue" after a usage limit, network drop, cancellation, or
+// repeated validation failure must resume the interrupted turn instead of
+// starting a blank one. Keep this deliberately narrow so ordinary requests
+// such as "continue the existing design but darker" still reach the agent as
+// new instructions.
+function isContinuationRequest(request) {
+  const text = String(request || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?]+$/g, "");
+  return /^(?:please\s+)?(?:continue|resume|go on|keep going|carry on|pick up where you left off|where were we)$/.test(
+    text
+  );
+}
+
 async function runAgent(session, request, options) {
   const local = await handleLocalRequest(session, request);
   if (local) {
@@ -7199,9 +7430,39 @@ async function runAgent(session, request, options) {
   }
 
   await session.mentionAttachments(request);
-  session.staged = new Map();
+  const continuation = isContinuationRequest(request);
+  let resumed = null;
+  if (continuation) {
+    resumed = session.pendingTask;
+    if (!resumed) {
+      throw new AimodeError(
+        "There is no interrupted task to continue. Send a new request, or use /resume <id> to pick a saved session."
+      );
+    }
+    request = resumed.request || request;
+    if (!options.json) {
+      uiAction(glyph.ring, "resume", dim(clip(request, 80)));
+    }
+  } else if (session.pendingTask) {
+    // A brand-new request supersedes an interrupted one. Its staged files are
+    // discarded and its checkpoint is closed, so "continue" cannot resurrect
+    // the abandoned task later.
+    await session.clearPendingTask();
+  }
+  if (resumed) {
+    const restored = await session.restorePendingTask(resumed);
+    if (restored.skipped.length && !options.json) {
+      uiWarning(
+        `Some staged files could not be restored: ${restored.skipped.join("; ")}`
+      );
+    }
+  } else {
+    session.staged = new Map();
+  }
   const staged = session.staged;
-  const actionHistory = [];
+  const actionHistory = Array.isArray(resumed?.actionHistory)
+    ? [...resumed.actionHistory]
+    : [];
   const projectIgnore = await gitignoreFor(session.root);
   const projectInstructions = await loadProjectInstructions(session.root);
   let tree = await buildTree(session.root, ".", {
@@ -7213,6 +7474,15 @@ async function runAgent(session, request, options) {
   const attachments = await session.attachmentText();
   const attachedNames = [...session.attached, ...session.images].join(", ");
   let latest = "";
+  if (resumed) {
+    latest =
+      `You are resuming an interrupted task, not starting a new one.\n` +
+      `Original request: ${clip(resumed.request || request, 800)}\n` +
+      (resumed.message ? `Interruption: ${clip(resumed.message, 800)}\n` : "") +
+      "Continue from the existing plan, action history, and staged files. " +
+      "Do not repeat completed work or re-plan from scratch unless the plan is wrong.";
+    if (resumed.latest) latest += `\n\nLast step status:\n${clip(resumed.latest, 1400)}`;
+  }
   let summary = "";
   let steps = 0;
   let parseErrors = 0;
@@ -7233,19 +7503,23 @@ async function runAgent(session, request, options) {
   const writeProgress = new Map();
   let lastListPath = "";
   let listRepeats = 0;
-  const userAnswers = [];
+  const userAnswers = Array.isArray(resumed?.userAnswers)
+    ? [...resumed.userAnswers]
+    : [];
   const readCache = new Map();
   let readSeq = 0;
   const notices = [];
-  let plan = [];
-  const appliedChanges = [];
+  let plan = Array.isArray(resumed?.plan) ? [...resumed.plan] : [];
+  const appliedChanges = Array.isArray(resumed?.appliedChanges)
+    ? [...resumed.appliedChanges]
+    : [];
   const appliedBackupFiles = [];
-  let appliedThisRun = false;
+  let appliedThisRun = appliedChanges.length > 0;
   let manifestChanged = false;
   let project = await projectWorkflowInfo(session.root, staged);
   const projectSetup = await requestNeedsProjectPlan(session.root, project, request);
-  let setupPlanRequired = projectSetup;
-  let setupInspected = false;
+  let setupPlanRequired = projectSetup && !(resumed?.plan?.length);
+  let setupInspected = Boolean(resumed?.plan?.length);
   const skillsText = skillSummary(session.skills);
   const mcpText = session.mcp?.summaryText?.() || "";
   const verification = {
@@ -7256,6 +7530,18 @@ async function runAgent(session, request, options) {
   };
   let verificationGateRounds = 0;
   const fsExpectation = detectFsExpectation(request);
+  // Keep a live reference to the current turn so an error can save a
+  // resumable checkpoint without threading the whole loop through a catch.
+  const taskState = {
+    request,
+    plan,
+    actionHistory,
+    userAnswers,
+    latest,
+    steps,
+    appliedChanges
+  };
+  session.activeTask = taskState;
 
   function noteProgress({ keepShellRepeats = false } = {}) {
     if (!keepShellRepeats) shellRepeatCounts.clear();
@@ -7412,6 +7698,9 @@ async function runAgent(session, request, options) {
 
   while (stepLimit === 0 || steps < stepLimit) {
     steps += 1;
+    taskState.steps = steps;
+    taskState.plan = plan;
+    taskState.latest = latest;
     const imageFiles = [...session.images].map((image) =>
       isAbsolute(image) || /^[A-Za-z]:[\\/]/.test(image)
         ? image
@@ -8534,8 +8823,10 @@ async function runAgent(session, request, options) {
             latest =
               `Your staged files failed validation:\n${clip(detail, 1800)}\n` +
               "Fix the reported file with a complete write or a targeted edit, then call done again. " +
-              "Do not repeat the same invalid content. If HTML tags, template literals, or JSX syntax are reported, " +
-              "encode every < as \\u003c, every > as \\u003e, every backtick as \\u0060, every * as \\u002a, " +
+              "Do not repeat the same invalid content. If template expression ${...} errors are reported, " +
+              "do not send raw or encoded backticks: rewrite the whole affected file with ordinary quotes and " +
+              "string concatenation instead of template literals. For HTML tags, JSX, or other syntax, " +
+              "encode every < as \\u003c, every > as \\u003e, every * as \\u002a, " +
               "every [ as \\u005b, and every ] as \\u005d in content.";
             if (!options.json) {
               uiWarning(`${firstLine} (asking the agent to fix it)`);
@@ -8706,7 +8997,9 @@ async function runAgent(session, request, options) {
               `Your staged files failed validation:\n${clip(detail, 1800)}\n` +
               "Fix the reported file NOW with one complete write or one targeted edit, then call done. " +
               "The complete staged content is shown above. Do not repeat the same invalid content. " +
-              "If HTML tags, template literals, or JSX syntax are reported, encode every < as \\u003c, every > as \\u003e, every backtick as \\u0060, every * as \\u002a, every [ as \\u005b, and every ] as \\u005d in content.",
+              "If template expression ${...} errors are reported, do not send raw or encoded backticks: " +
+              "rewrite the whole affected file with ordinary quotes and string concatenation instead of template literals. " +
+              "For HTML tags, JSX, or other syntax, encode every < as \\u003c, every > as \\u003e, every * as \\u002a, every [ as \\u005b, and every ] as \\u005d in content.",
             step: steps + 1,
             maxSteps: stepLimit,
             staged,
@@ -10177,6 +10470,11 @@ async function handleCommand(session, line) {
     session.readRecords.clear();
     session.completed = session.completed.slice(-8);
     uiSuccess(`resumed ${info.id} with ${info.turns} prior turn${info.turns === 1 ? "" : "s"}`);
+    if (session.pendingTask?.request) {
+      uiNote(
+        `interrupted: ${clip(session.pendingTask.request, 90)}\n  Type continue (or resume) to pick up where it stopped.`
+      );
+    }
     return;
   }
   if (command === "/new") {
@@ -10252,6 +10550,9 @@ async function interactive(session) {
       await session.recordError(request, error.message);
       console.error();
       uiError(error.message);
+      if (session.pendingTask) {
+        uiNote("The task is saved. Type continue (or resume) to pick up where it stopped.");
+      }
     }
   }
 }
@@ -10369,6 +10670,11 @@ async function main() {
           "session",
           `${accent(info.id)} ${dim(`${info.turns} prior turn${info.turns === 1 ? "" : "s"}`)}`
         );
+        if (session.pendingTask?.request) {
+          uiNote(
+            `interrupted: ${clip(session.pendingTask.request, 90)}\n  Type continue (or resume) to pick up where it stopped.`
+          );
+        }
       }
     } else {
       await session.startSession();
@@ -10438,6 +10744,10 @@ export {
   imagePlaceholderIssues,
   isPngBuffer,
   readClipboardImagePaths,
+  isContinuationRequest,
+  referencedAssetIssues,
+  isExternalReference,
+  isBareExternalReference,
   jsxCommentTransportIssues,
   jsxSyntaxIssues,
   normalizeWriteContent,
