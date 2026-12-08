@@ -7942,7 +7942,7 @@ async function runAgent(session, request, options) {
         if (duplicate) {
           const repeats = (readDuplicateCounts.get(read.rel) || 0) + 1;
           readDuplicateCounts.set(read.rel, repeats);
-          if (repeats > 2) {
+          if (repeats >= 2) {
             stopReason =
               `Stopped because the agent re-read ${read.rel} ${repeats} times while its ` +
               "content was already in context, without making an edit or staging a file.";
