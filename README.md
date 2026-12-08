@@ -66,8 +66,9 @@ On the first run:
 3. Leave that Chrome window open while you use `aimode`. Closing it stops AI
    Mode from answering.
 
-Do not use your everyday Chrome profile. The CLI uses the dedicated
-`%USERPROFILE%\aimode-profile` profile by default.
+Do not use your everyday Chrome profile. The CLI uses a dedicated
+`aimode-profile` folder in your home directory (`%USERPROFILE%\aimode-profile`
+on Windows) by default.
 
 ### 3. Open a project
 
@@ -127,6 +128,8 @@ complete. Press `Esc` twice or `Ctrl+C` to exit.
   in a project you trust.
 - Use `--workspace-only` when the agent should not read or write outside the
   project.
+- If `aimode` is not recognized after installing, close and reopen your
+  terminal. You can also check that `npm prefix -g` is on your `PATH`.
 - If Chrome is not found, set `AIMODE_CHROME` to the Chrome executable. Profile
   and port can be changed with `AIMODE_PROFILE_DIR`, `AIMODE_CDP_PORT`, and
   `AIMODE_CDP`.
