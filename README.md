@@ -818,11 +818,27 @@ receives the session file.
 There is no full chat replay to compact in the OpenCode sense. Each AI Mode step
 is stateless: the CLI rebuilds one bounded prompt from the latest tool result,
 the current read context, the last twelve actions, and the last five completed
-summaries. The default 32,000-character budget is therefore the real limit, not
-the age of the session. `/compact` trims older summaries and clears the
-read-verification cache when you want a hard reset; use `/drop` to remove large
-attachments, and read line ranges for very large files. `/status` shows the last
-prompt size against the budget.
+summaries. Following Claude Code, OpenCode, and Codex, the prompt is compacted
+per step: only the files that fit the working set are sent, older read bodies
+are dropped, and the action trail is summarized. The default
+40,000-character budget is therefore the real limit, not the age of the session.
+`/compact` trims older summaries and clears the read-verification cache when you
+want a hard reset; use `/drop` to remove large attachments, and read line ranges
+for very large files. `/status` shows the last prompt size against the budget.
+This mirrors the documented patterns in
+[Claude Code](https://code.claude.com/docs/en/context-window),
+[OpenCode](https://opencode.ai/docs/compaction), and
+[Codex](https://github.com/openai/codex): keep a recent working set, summarize the
+rest, and re-read important files instead of replaying everything.
+
+A cached file is not assumed to be visible. The CLI records whether the whole
+file actually reached the last prompt. If the prompt budget clipped or dropped
+it, a later read returns the real content instead of saying "already in
+context". If the whole file is present and the model asks again, the CLI replies
+with a short stub; repeating the same read returns the full content again, so a
+legitimate re-orientation is never blocked. After two stubs the file is always
+returned. This keeps the token-saving dedup without the dead loop where a stub
+points at content the model no longer has.
 
 Project instructions are loaded from `~/.aimode/AGENTS.md`, `<root>/AIMODE.md`,
 and `<root>/AGENTS.md`, clipped to fit the prompt. They are standing rules for the
@@ -863,9 +879,10 @@ Use `--max-steps <n>` only if you want your own cap (`0` means unlimited). Files
 that were read or staged are kept in the request context so the agent does not
 have to re-read them, and the instructions allow materially different revisions
 of the same file while discouraging repeated cosmetic rewrites. The loop waits
-1.2 s between calls and budgets the prompt at 32,000 characters by default.
+1.2 s between calls and budgets the prompt at 40,000 characters by default.
 Repeated file reads are never stopped by a repeat counter: if the prompt budget
-drops a file, the agent may read it again. Complete
+drops or clips a file, the agent may read it again and receives the real content.
+Complete
 `write` actions are **not capped by default**: real source files often exceed
 10,000 characters, and a size ceiling forced the agent into partial patches or
 a dead end. `--max-file-chars <n>` still adds your own guard (`0`, the default,
@@ -1105,17 +1122,17 @@ aimode.cmd         Windows wrapper for tools/aimode.mjs
 | `aimode` deleted a file | `trash` moves it to `%LOCALAPPDATA%\aimode\trash` (or `~/.aimode/trash`); the result includes `trashPath`. Move it back manually. Shell commands can delete permanently if you enabled shell |
 | `--continue` says no saved session | the transcript directory is per workspace. Run one request there first, or pass `--root` to the workspace that owns the session. `/sessions` lists them |
 | typing `continue` starts a blank turn or forgets the plan | fixed in 0.12.1: an interrupted turn saves its request, plan, action history, and staged files. Type `continue` (or `resume`) in the same session, or restart with `--continue` and then type `continue`. A new unrelated request discards the old checkpoint |
-| the agent keeps re-reading `src/App.jsx` and burns the usage limit | fixed in 0.12.2: after two duplicate reads of a file already in context, the turn stops with a saved pending task instead of repeating until the provider limit. Type `continue` to resume with the existing context |
-| a `continue` after a usage limit still forgets the prompt | make sure the running process is 0.12.2 or newer (`aimode --version`). A process started under an older version cannot load the new pending-task code; restart it, then use `--continue` and type `continue` |
+| the agent keeps re-reading `src/App.jsx` and burns the usage limit | fixed in 0.13.0: a re-read is a one-line stub only when the whole file was actually in the last prompt. If the file was clipped, evicted, or changed, the read returns real content; repeating the same read also returns it. The turn no longer hard-stops on a read counter |
+| a `continue` after a usage limit still forgets the prompt | make sure the running process is 0.13.0 or newer (`aimode --version`). A process started under an older version cannot load the new pending-task code; restart it, then use `--continue` and type `continue` |
 | `--resume <id>` cannot find the session | the id may belong to another workspace. Start `aimode` with that workspace's `--root`, then use `/resume <id>` or `--resume <id>` |
 | a project `.aimode/config.json` seems ignored | a project config can only tighten the user config. `plan`/`manual`/`semi-automatic`/`automatic`/`full` and per-tool permissions are merged toward the stricter value; deny lists are combined |
 | `/root` changes the folder but `--continue` misses later turns | fixed in 0.10.4: switching workspaces now rebinds the JSONL session file under the new workspace and reloads its config |
-| the agent stops after re-reading existing files | fixed in 0.10.5: repeated reads are no longer an immediate stop, and the default 32,000-character prompt keeps a small multi-file set in context. 0.12.2 adds a loop guard: after two duplicate reads of a file already in context, the turn stops with a resumable pending task instead of burning the usage limit |
-| project rules are ignored | put them in `<root>/AIMODE.md`, `<root>/AGENTS.md`, or `~/.aimode/AGENTS.md`. They are clipped to the 32k prompt budget; `/status` shows context size. `.gitignore` filters discovery, so a file ignored there may not appear in the tree or `glob` |
+| the agent stops after re-reading existing files | fixed in 0.13.0: reads are never stopped by a repeat counter. The CLI checks what actually reached the prompt and refreshes clipped or evicted content, so a legitimate re-read always works |
+| project rules are ignored | put them in `<root>/AIMODE.md`, `<root>/AGENTS.md`, or `~/.aimode/AGENTS.md`. They are clipped to the 40k prompt budget; `/status` shows context size. `.gitignore` filters discovery, so a file ignored there may not appear in the tree or `glob` |
 | `aimode` edit says the old text was not found | the file changed or the model quoted text that is not present; re-read the file and retry with exact current text |
 | `aimode` edit says the old text appears more than once | add surrounding context to `old` so the match is unique, or set `replaceAll: true` only when every occurrence should change |
 | `aimode` should not read or write outside the project | add `--workspace-only` (or set `AIMODE_WORKSPACE_ONLY=1`) to restrict reads, staged writes, and typed filesystem actions to the workspace |
-| `aimode` prompt is too large | attach fewer files, read a line range, run `/compact`, or raise `--max-prompt-chars` (default 32,000; the direct route is URL-limited) |
+| `aimode` prompt is too large | attach fewer files, read a line range, run `/compact`, or raise `--max-prompt-chars` (default 40,000; the direct route is URL-limited) |
 | MCP server is unavailable | check `mcp` in `~/.aimode/config.json`, run `/mcp` for the startup error, and verify the command works in a terminal. A project config can only add servers when `allowProjectMcp` is true in the user config |
 | MCP tool call is refused | `plan` denies `mcp`; `manual`/`semi-automatic`/`automatic` prompt unless `--yes` is set. Set `permissions.mcp` to `allow` only for servers you trust |
 | `/skills` finds nothing | put `SKILL.md` under `<workspace>/.aimode/skills/<name>/`, `<workspace>/.opencode/skills/<name>/`, or `~/.aimode/skills/<name>/`; check the frontmatter name and description |

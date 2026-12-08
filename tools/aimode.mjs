@@ -52,7 +52,7 @@ const execFileAsync = promisify(execFile);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIRECT = join(SCRIPT_DIR, "direct-ask.mjs");
 const DEFAULT_BROWSER = join(SCRIPT_DIR, "browser-ask.mjs");
-const VERSION = "0.12.2";
+const VERSION = "0.13.0";
 const MIN_PROMPT_CHARS = 4000;
 const MAX_IMAGE_PROMPT_CHARS = 8192;
 // AI Mode answers image threads more reliably when the first sentence is a
@@ -404,7 +404,7 @@ ${bold("Options:")}
   --max-steps <n>          Optional step cap (default: unlimited; 0 = unlimited)
   --max-file-chars <n>     Complete write/read guard in characters
                            (default 0: unlimited)
-  --max-prompt-chars <n>   Maximum prompt sent to AI Mode (default: 32000)
+  --max-prompt-chars <n>   Maximum prompt sent to AI Mode (default: 40000)
   --image <path>           Attach an image natively (repeatable; first use uploads,
                            later steps reuse the cached image; 8192-char limit)
   --step-delay <ms>        Delay between AI calls (default: 1200)
@@ -434,7 +434,7 @@ ${bold("Interactive commands:")}
   /diff                    Show the last preview
   /undo                    Restore the last applied change set
   /status                  Show workspace and agent state
-  /compact                 Drop old request summaries and the read cache
+  /compact                 Compact old summaries; keep plan, staged files, and current work
   /skills                  List available local skills
   /mcp                     Show MCP servers and tools
   /root [dir]              Show or change the workspace directory
@@ -480,7 +480,7 @@ function parseArgs(argv) {
     version: false,
     maxSteps: 0,
     maxFileChars: 0,
-    maxPromptChars: 32000,
+    maxPromptChars: 40000,
     stepDelay: 1200,
     allowShell: process.env.AIMODE_ALLOW_SHELL === "1",
     shellChoice: false,
@@ -3831,13 +3831,21 @@ async function runShell(session, command, cwd, timeoutMs, options) {
   });
 }
 
-function buildReadContext(readCache, budget) {
+// Build the file-content section of the next prompt and record exactly what
+// reached it. The same cache entry can be present while its tail was clipped by
+// the prompt budget, so "was read before" is not the same as "the model can see
+// it now". The read loop uses lastSentStep/lastSentFully to decide between a
+// cheap unchanged stub and a real refresh.
+function buildReadContext(readCache, budget, promptStep = 0) {
   if (!readCache?.size) return "";
   const entries = [...readCache.values()].sort((a, b) => b.seq - a.seq);
   const parts = [];
   const omitted = [];
   let remaining = Math.max(0, budget);
   for (const entry of entries) {
+    entry.lastSentStep = 0;
+    entry.lastSentChars = 0;
+    entry.lastSentFully = false;
     const label = entry.staged
       ? `staged, ${entry.totalLines} lines`
       : entry.full
@@ -3850,6 +3858,9 @@ function buildReadContext(readCache, budget) {
     if (block.length <= remaining) {
       parts.push(block);
       remaining -= block.length + 2;
+      entry.lastSentStep = promptStep;
+      entry.lastSentChars = entry.content.length;
+      entry.lastSentFully = true;
       continue;
     }
     // A file can legitimately be larger than one prompt. Show as much of its
@@ -3860,9 +3871,12 @@ function buildReadContext(readCache, budget) {
       const shown = entry.content.slice(0, Math.max(0, room - 28));
       const note =
         `\n… (only the first ${shown.length} of ${entry.content.length} characters are shown; ` +
-        "do not rewrite the complete file from this excerpt. Read a line range for the rest, " +
+        "the rest is not in this prompt. Read a line range for the rest, " +
         "or use a targeted edit.)";
       parts.push(`${header}${shown}${note}`);
+      entry.lastSentStep = promptStep;
+      entry.lastSentChars = shown.length;
+      entry.lastSentFully = false;
       remaining = 0;
     } else {
       omitted.push(entry.rel);
@@ -3875,6 +3889,99 @@ function buildReadContext(readCache, budget) {
     parts.push(`(Content omitted for prompt space: ${omitted.join(", ")}. ${lead})`);
   }
   return parts.join("\n\n");
+}
+
+// The prompt can be shortened again after buildReadContext (project
+// instructions, latest output, image limits), so confirm against the final
+// string. This prevents a stub from claiming content is present when it was
+// actually clipped away.
+function markPromptReadVisibility(readCache, prompt, promptStep) {
+  if (!readCache?.size) return;
+  const text = String(prompt || "");
+  for (const entry of readCache.values()) {
+    const content = String(entry.content || "");
+    if (!content) {
+      entry.lastSentStep = 0;
+      entry.lastSentChars = 0;
+      entry.lastSentFully = false;
+      continue;
+    }
+    if (text.includes(content)) {
+      entry.lastSentStep = promptStep;
+      entry.lastSentChars = content.length;
+      entry.lastSentFully = true;
+      continue;
+    }
+    let probeLength = Math.min(220, content.length);
+    let visibleChars = 0;
+    while (probeLength >= 40) {
+      if (text.includes(content.slice(0, probeLength))) {
+        visibleChars = probeLength;
+        break;
+      }
+      probeLength = Math.floor(probeLength / 2);
+    }
+    entry.lastSentStep = visibleChars ? promptStep : 0;
+    entry.lastSentChars = visibleChars;
+    entry.lastSentFully = false;
+  }
+}
+
+// Decide how a read action should be answered:
+// - fresh: new path/range/hash -> return content
+// - staged: never read a stale disk copy over an already staged revision
+// - stub: the exact content is fully in the prompt just sent; return one line
+// - refresh: content was clipped/evicted/changed, or the model retried after a
+//   stub. This is the escape hatch; it always returns real content.
+function decideReadAction({ existing, read, promptStep, alreadyStaged = false }) {
+  if (alreadyStaged) return "staged";
+  if (!existing) return "fresh";
+  const sameRead =
+    existing.hash === read.hash &&
+    existing.full === read.full &&
+    existing.startLine === read.startLine &&
+    existing.endLine === read.endLine;
+  if (!sameRead) return "fresh";
+  const fullyVisible = existing.lastSentStep === promptStep && existing.lastSentFully;
+  if (!fullyVisible) return "refresh";
+  const retriedAfterStub =
+    existing.lastStubStep === promptStep - 1 && existing.lastStubHash === read.hash;
+  if (retriedAfterStub) return "refresh";
+  // A model occasionally asks twice before acting. Give it one cheap stub,
+  // then return real content on every later read instead of hard-stopping.
+  const stubs = Number(existing.stubCount) || 0;
+  return stubs < 2 ? "stub" : "refresh";
+}
+
+// Keep only the working set that fits the read budget. Staged files and the
+// most recently read entries stay; old bodies are dropped and can be fetched
+// again normally. This is the per-step equivalent of compaction: the next
+// prompt does not replay every file the turn ever touched.
+function compactReadCache(readCache, budget) {
+  if (!readCache?.size) return 0;
+  const target = Math.max(2000, Number(budget) * 1.15);
+  let total = 0;
+  for (const entry of readCache.values()) total += String(entry.content || "").length;
+  if (total <= target) return 0;
+  const byAge = [...readCache.values()].sort((a, b) => a.seq - b.seq);
+  const keepNewest = new Set(byAge.slice(-4).map((entry) => entry.rel));
+  let dropped = 0;
+  for (const entry of byAge) {
+    if (total <= target) break;
+    if (entry.staged || keepNewest.has(entry.rel)) continue;
+    readCache.delete(entry.rel);
+    total -= String(entry.content || "").length;
+    dropped += 1;
+  }
+  return dropped;
+}
+
+// Older action rows are useful only as a short trail. Replace them with a
+// single count so long turns do not grow the prompt or the pending snapshot.
+function compactActionHistory(actionHistory, keep = 16) {
+  if (!Array.isArray(actionHistory) || actionHistory.length <= keep + 4) return;
+  const removed = actionHistory.length - keep;
+  actionHistory.splice(0, removed, `earlier: ${removed} actions (reads, listings, checks) summarized`);
 }
 
 const AGENT_WORKFLOW_RULES = `- Workflow: Discover, Plan, Implement, Apply, Verify, Repair, Done.
@@ -7525,7 +7632,6 @@ async function runAgent(session, request, options) {
     ? [...resumed.userAnswers]
     : [];
   const readCache = new Map();
-  const readDuplicateCounts = new Map();
   let readSeq = 0;
   const notices = [];
   let plan = Array.isArray(resumed?.plan) ? [...resumed.plan] : [];
@@ -7564,7 +7670,6 @@ async function runAgent(session, request, options) {
 
   function noteProgress({ keepShellRepeats = false } = {}) {
     if (!keepShellRepeats) shellRepeatCounts.clear();
-    readDuplicateCounts.clear();
   }
 
   async function confirmFsMutation(label, detail) {
@@ -7709,85 +7814,72 @@ async function runAgent(session, request, options) {
 
   const nonce = `AIMODE-${randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`;
   const stepLimit = Number(options.maxSteps) || 0;
-  const promptCap = Number(options.maxPromptChars) || 32000;
-  // Reserve room for the fixed instruction block and let the rest of the prompt
-  // hold the files the agent actually read. This keeps small multi-file edits
-  // (for example index.html + script.js + styles.css) together instead of
-  // evicting one file and making the agent re-read it.
-  const readContextBudget = Math.max(3000, promptCap - 10000);
+  const promptCap = Number(options.maxPromptChars) || 40000;
+  let readContextBudget = Math.max(3500, promptCap - 14000);
 
   while (stepLimit === 0 || steps < stepLimit) {
     steps += 1;
     taskState.steps = steps;
     taskState.plan = plan;
     taskState.latest = latest;
+    compactActionHistory(actionHistory);
     const imageFiles = [...session.images].map((image) =>
       isAbsolute(image) || /^[A-Za-z]:[\\/]/.test(image)
         ? image
         : resolve(session.root, image)
     );
+
+    // Budget from the real fixed prompt instead of assuming 10k characters of
+    // instructions. This lets a normal source file fit in one prompt and marks
+    // anything that still does not fit as partial, so a re-read refreshes it
+    // instead of being rejected as "already in context".
+    const commonArgs = {
+      request,
+      root: session.root,
+      allowOutsideReads: session.allowOutsideReads,
+      allowOutsideWrites: session.allowOutsideWrites,
+      tree,
+      git,
+      attachments,
+      attachedNames,
+      attachmentsProvided,
+      userAnswers,
+      completed: session.completed,
+      actionHistory,
+      latest,
+      step: steps,
+      maxSteps: stepLimit,
+      staged,
+      plan,
+      applied: appliedChanges.map((change) => change.path),
+      projectHint: projectWorkflowText(project),
+      projectInstructions,
+      mcpText,
+      skillsText,
+      nonce,
+      maxPromptChars: promptCap,
+      allowShell: session.allowShell,
+      permissionMode: session.permissionMode,
+      projectSetup: projectSetup && setupPlanRequired
+    };
+    const fixedProbe = buildPrompt({
+      ...commonArgs,
+      attachmentsProvided: false,
+      latest: "",
+      readContext: ""
+    });
+    readContextBudget = Math.max(3500, promptCap - fixedProbe.length - 1200);
+    compactReadCache(readCache, readContextBudget);
     const readContext = buildReadContext(
       readCache,
-      imageFiles.length ? Math.min(readContextBudget, 2200) : readContextBudget
+      imageFiles.length ? Math.min(readContextBudget, 2200) : readContextBudget,
+      steps
     );
     const prompt = imageFiles.length
-      ? buildImagePrompt({
-          request,
-          root: session.root,
-          allowOutsideReads: session.allowOutsideReads,
-          allowOutsideWrites: session.allowOutsideWrites,
-          tree,
-          attachments,
-          attachedNames,
-          readContext,
-          userAnswers,
-          completed: session.completed,
-          actionHistory,
-          latest,
-          step: steps,
-          maxSteps: stepLimit,
-          staged,
-          plan,
-          applied: appliedChanges.map((change) => change.path),
-          projectHint: projectWorkflowText(project),
-          projectInstructions,
-          nonce,
-          maxPromptChars: promptCap,
-          allowShell: session.allowShell,
-          permissionMode: session.permissionMode,
-          projectSetup: projectSetup && setupPlanRequired
-        })
-      : buildPrompt({
-          request,
-          root: session.root,
-          allowOutsideReads: session.allowOutsideReads,
-          allowOutsideWrites: session.allowOutsideWrites,
-          tree,
-          git,
-          attachments,
-          attachedNames,
-          attachmentsProvided,
-          readContext,
-          userAnswers,
-          completed: session.completed,
-          actionHistory,
-          latest,
-          step: steps,
-          maxSteps: stepLimit,
-          staged,
-          plan,
-          applied: appliedChanges.map((change) => change.path),
-          projectHint: projectWorkflowText(project),
-          projectInstructions,
-          mcpText,
-          skillsText,
-          nonce,
-          maxPromptChars: promptCap,
-          allowShell: session.allowShell,
-          permissionMode: session.permissionMode,
-          projectSetup: projectSetup && setupPlanRequired
-        });
+      ? buildImagePrompt({ ...commonArgs, readContext })
+      : buildPrompt({ ...commonArgs, readContext });
     attachmentsProvided = false;
+    markPromptReadVisibility(readCache, prompt, steps);
     session.lastPromptChars = prompt.length;
 
     const thinking = {
@@ -7938,34 +8030,41 @@ async function runAgent(session, request, options) {
         const read = await session.readForAgent(action.path, action.start, action.end);
         const existing = readCache.get(read.rel);
         const alreadyStaged = Boolean(existing?.staged);
-        const duplicate =
-          alreadyStaged ||
-          Boolean(
-            existing &&
-              existing.hash === read.hash &&
-              existing.full === read.full &&
-              existing.startLine === read.startLine &&
-              existing.endLine === read.endLine
-          );
-        if (duplicate) {
-          const repeats = (readDuplicateCounts.get(read.rel) || 0) + 1;
-          readDuplicateCounts.set(read.rel, repeats);
-          if (repeats >= 2) {
-            stopReason =
-              `Stopped because the agent re-read ${read.rel} ${repeats} times while its ` +
-              "content was already in context, without making an edit or staging a file.";
-            summary = stopReason;
-            actionHistory.push(stopReason);
-            if (!options.json) uiWarning(stopReason);
-            break;
-          }
-        }
-        if (alreadyStaged) {
+        const decision = decideReadAction({
+          existing,
+          read,
+          promptStep: steps,
+          alreadyStaged
+        });
+        if (decision === "staged") {
           actionHistory.push(`re-read ${read.rel} (already staged)`);
           latest =
             `You already staged ${read.rel}; its staged content is in the read context above. ` +
             "Do not read it from disk again. Stage a revised complete file, continue with another file, or call done.";
+        } else if (decision === "stub") {
+          // The exact file/range was fully present in the prompt just sent.
+          // Return one short line instead of paying for the whole file again.
+          existing.stubCount = (Number(existing.stubCount) || 0) + 1;
+          existing.lastStubStep = steps;
+          existing.lastStubHash = read.hash;
+          existing.seq = ++readSeq;
+          actionHistory.push(`read ${read.rel} (unchanged; already in prompt)`);
+          latest =
+            `The complete content of ${read.rel} is already in the prompt you just received. ` +
+            "Use it and make the edit now. Do not read it again unless you truly need a fresh copy; " +
+            "repeating this exact read returns the full content.";
+          if (existing.stubCount >= 2) {
+            latest +=
+              `\nYou have asked for this unchanged file ${existing.stubCount} times. Stop reading and act: edit, write, apply, ask, or done.`;
+          }
+          if (!options.json) {
+            uiAction(glyph.read, "read", `${blue(read.rel)} ${dim("unchanged; already in prompt")}`);
+          }
         } else {
+          // Fresh read, changed file, evicted/clipped content, or a deliberate
+          // retry after a stub. Always return real content here: a note must
+          // never point at content the model no longer has.
+          const refreshed = decision === "refresh";
           const entry = {
             rel: read.rel,
             content: read.content,
@@ -7975,43 +8074,38 @@ async function runAgent(session, request, options) {
             totalLines: read.totalLines,
             truncated: read.truncated,
             hash: read.hash,
-            seq: ++readSeq
+            seq: ++readSeq,
+            // Keep the no-progress count across a refresh of the same read.
+            // A genuinely new/changed read starts fresh.
+            stubCount: refreshed ? Math.min(2, Number(existing?.stubCount) || 0) : 0,
+            lastStubStep: 0,
+            lastStubHash: ""
           };
-          // A full read of a file larger than one prompt cannot actually reach
-          // the model. Let a requested line range replace that oversized entry
-          // so the range is what the next prompt shows.
-          const existingOversized =
-            existing?.full && existing.content.length > readContextBudget - 600;
-          if (!existing || read.full || !existing.full || existingOversized) {
-            readCache.set(read.rel, entry);
-          } else {
-            existing.seq = entry.seq;
-          }
+          readCache.set(read.rel, entry);
           actionHistory.push(
-            duplicate
-              ? `re-read ${read.rel} (content already provided)`
+            refreshed
+              ? `read ${read.rel} (refreshed; previous copy was clipped or evicted)`
               : `read ${read.rel}${read.full ? " (complete)" : ` (partial ${read.startLine}-${read.endLine} of ${read.totalLines})`}`
           );
-          latest = duplicate
-            ? existing?.full
-              ? `You already read ${read.rel} completely. Its content is in the read context above. Do not read it again; make a targeted edit to the relevant text, stage a complete replacement, or call done if no change is needed.`
-              : `You already read lines ${read.startLine}-${read.endLine} of ${read.rel}. That range is in the read context above; read only the remaining lines if you still need them, then make a targeted edit or stage a complete replacement.`
+          latest = refreshed
+            ? `Refreshed the full content of ${read.rel}; it is now in the read context above. ` +
+              (read.full ? "Use it and make the change." : "Use this range; read other lines only if needed.")
             : read.full
               ? `Read ${read.rel} completely. Its content is now in the read context above. Do not read it again; make a targeted edit to the relevant text or stage a complete replacement next.`
               : `Read lines ${read.startLine}-${read.endLine} of ${read.rel}. That range is in the read context above; read the remaining lines if you still need them, then make a targeted edit or stage a complete replacement.`;
           if (read.full && read.content.length > readContextBudget - 600) {
             latest +=
-              "\nThis file is larger than the prompt's read space, so only its beginning is shown above. " +
-              "For a localized change, use a targeted edit. Before rewriting the whole file, read the remaining line ranges.";
+              "\nThis file is larger than one prompt's read space, so this prompt may show only part of it. " +
+              "For a localized change, use a targeted edit; otherwise read the remaining line ranges before rewriting the whole file.";
           }
-        }
-        if (!options.json) {
-          const meta = duplicate
-            ? "already in context"
-            : read.full
-              ? "complete"
-              : `lines ${read.startLine}-${read.endLine} of ${read.totalLines}`;
-          uiAction(glyph.read, "read", `${blue(read.rel)} ${dim(meta)}`);
+          if (!options.json) {
+            const meta = refreshed
+              ? "refreshed"
+              : read.full
+                ? "complete"
+                : `lines ${read.startLine}-${read.endLine} of ${read.totalLines}`;
+            uiAction(glyph.read, "read", `${blue(read.rel)} ${dim(meta)}`);
+          }
         }
       } else if (action.action === "mkdir") {
         const mkdirPermission = session.requirePermission("mkdir", action.path);
@@ -9407,7 +9501,7 @@ async function runAgent(session, request, options) {
 const SLASH_COMMANDS = Object.freeze([
   { command: "/help", description: "Show this help", aliases: ["/?"] },
   { command: "/new", description: "Start a new session" },
-  { command: "/compact", description: "Drop old summaries and the read cache" },
+  { command: "/compact", description: "Compact old summaries and keep current work" },
   { command: "/status", description: "Show workspace and agent state" },
   { command: "/mode", description: "Show or change manual/semi-automatic/automatic/plan/full", arg: true },
   { command: "/shell", description: "Show or toggle agent shell access", arg: true },
@@ -10127,7 +10221,7 @@ ${uiRule("session", 0)}
 ${row("/help", "Show this help")}
 ${row("/status", "Show workspace and agent state")}
 ${row("/info", "Show machine, workspace, and access details")}
-${row("/compact", "Drop old request summaries and the read cache")}
+${row("/compact", "Compact old summaries; keep current plan and staged files")}
 ${row("/skills", "List available local skills")}
 ${row("/mcp", "Show MCP servers and tools")}
 ${row("/reset", "Clear attachments and history")}
@@ -10403,8 +10497,8 @@ async function handleCommand(session, line) {
       [
         "context:",
         session.lastPromptChars
-          ? `${session.lastPromptChars} chars (~${Math.ceil(session.lastPromptChars / 4)} tokens) of ${session.options.maxPromptChars || 32000}`
-          : `not measured yet (limit ${session.options.maxPromptChars || 32000})`
+          ? `${session.lastPromptChars} chars (~${Math.ceil(session.lastPromptChars / 4)} tokens) of ${session.options.maxPromptChars || 40000}`
+          : `not measured yet (limit ${session.options.maxPromptChars || 40000})`
       ],
       ["attached:", attached.length ? attached.join(", ") : dim("(none)")],
       ["history:", `${session.completed.length} request${session.completed.length === 1 ? "" : "s"}`],
@@ -10422,6 +10516,9 @@ async function handleCommand(session, line) {
     session.lastPromptChars = 0;
     uiSuccess(
       `compacted ${Math.max(0, before - session.completed.length)} old request summar${before - session.completed.length === 1 ? "y" : "ies"}`
+    );
+    uiNote(
+      "current plan, staged files, and pending task are kept; each agent step also drops old read bodies that no longer fit the working set"
     );
     uiNote("read verification cache cleared; files must be read again before a complete write");
     return;
@@ -10773,6 +10870,11 @@ export {
   parseAction,
   buildPrompt,
   buildImagePrompt,
+  buildReadContext,
+  markPromptReadVisibility,
+  decideReadAction,
+  compactReadCache,
+  compactActionHistory,
   SLASH_COMMANDS,
   slashCommandMatches,
   textDisplayWidth,

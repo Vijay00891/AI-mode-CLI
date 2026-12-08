@@ -22,6 +22,11 @@ import {
   workspaceHasImplementation,
   buildPrompt,
   buildImagePrompt,
+  buildReadContext,
+  markPromptReadVisibility,
+  decideReadAction,
+  compactReadCache,
+  compactActionHistory,
   parseAction,
   normalizePermissionMode,
   shellLooksCritical,
@@ -425,6 +430,142 @@ test("project setup rules appear in the prompt only while the plan is required",
     }),
     /NEW PROJECT \/ SETUP/
   );
+});
+
+test("read context records whether the whole file actually reached the prompt", () => {
+  const makeEntry = (content) => ({
+    rel: "src/App.jsx",
+    content,
+    full: true,
+    startLine: 1,
+    endLine: 100,
+    totalLines: 100,
+    truncated: false,
+    hash: "h",
+    seq: 1
+  });
+  const fullCache = new Map([["src/App.jsx", makeEntry("x".repeat(400))]]);
+  buildReadContext(fullCache, 2000, 7);
+  assert.equal(fullCache.get("src/App.jsx").lastSentStep, 7);
+  assert.equal(fullCache.get("src/App.jsx").lastSentFully, true);
+
+  const partialCache = new Map([["src/App.jsx", makeEntry("x".repeat(4000))]]);
+  buildReadContext(partialCache, 1200, 7);
+  const partial = partialCache.get("src/App.jsx");
+  assert.equal(partial.lastSentStep, 7);
+  assert.equal(partial.lastSentFully, false);
+  assert.ok(partial.lastSentChars > 0);
+
+  const omittedCache = new Map([["src/App.jsx", makeEntry("x".repeat(4000))]]);
+  buildReadContext(omittedCache, 200, 7);
+  const omitted = omittedCache.get("src/App.jsx");
+  assert.equal(omitted.lastSentStep, 0);
+  assert.equal(omitted.lastSentFully, false);
+});
+
+test("final prompt visibility overrides an optimistic read-context flag", () => {
+  const entry = {
+    rel: "src/App.jsx",
+    content: "abcdefghij".repeat(30),
+    full: true,
+    seq: 1
+  };
+  const cache = new Map([["src/App.jsx", entry]]);
+  markPromptReadVisibility(cache, `header\n${entry.content}\nfooter`, 4);
+  assert.equal(entry.lastSentStep, 4);
+  assert.equal(entry.lastSentFully, true);
+
+  markPromptReadVisibility(cache, `header\n${entry.content.slice(0, 100)}\nfooter`, 5);
+  assert.equal(entry.lastSentStep, 5);
+  assert.equal(entry.lastSentFully, false);
+});
+
+test("a re-read is refreshed when content was clipped, evicted, or changed", () => {
+  const read = {
+    hash: "same",
+    full: true,
+    startLine: 1,
+    endLine: 100
+  };
+  const visible = {
+    ...read,
+    seq: 1,
+    lastSentStep: 5,
+    lastSentFully: true,
+    stubCount: 0,
+    lastStubStep: 0,
+    lastStubHash: ""
+  };
+  assert.equal(decideReadAction({ existing: visible, read, promptStep: 5 }), "stub");
+  assert.equal(
+    decideReadAction({
+      existing: { ...visible, lastSentStep: 4 },
+      read,
+      promptStep: 5
+    }),
+    "refresh"
+  );
+  assert.equal(
+    decideReadAction({
+      existing: { ...visible, lastSentFully: false },
+      read,
+      promptStep: 5
+    }),
+    "refresh"
+  );
+  assert.equal(
+    decideReadAction({
+      existing: { ...visible, hash: "changed" },
+      read,
+      promptStep: 5
+    }),
+    "fresh"
+  );
+  assert.equal(
+    decideReadAction({
+      existing: { ...visible, lastStubStep: 4, lastStubHash: "same" },
+      read,
+      promptStep: 5
+    }),
+    "refresh"
+  );
+  assert.equal(
+    decideReadAction({
+      existing: { ...visible, stubCount: 2 },
+      read,
+      promptStep: 5
+    }),
+    "refresh"
+  );
+  assert.equal(
+    decideReadAction({ existing: visible, read, promptStep: 5, alreadyStaged: true }),
+    "staged"
+  );
+});
+
+test("read-cache compaction drops old bodies but keeps staged and newest files", () => {
+  const cache = new Map();
+  for (let index = 1; index <= 6; index += 1) {
+    cache.set(`f${index}.js`, {
+      rel: `f${index}.js`,
+      content: "x".repeat(1000),
+      seq: index,
+      staged: index === 1
+    });
+  }
+  const dropped = compactReadCache(cache, 2000);
+  assert.equal(dropped, 1);
+  assert.equal(cache.has("f1.js"), true, "staged file must survive");
+  assert.equal(cache.has("f2.js"), false, "oldest unstaged file is dropped");
+  assert.equal(cache.has("f6.js"), true, "newest file survives");
+});
+
+test("action history compaction keeps a short recent trail", () => {
+  const history = Array.from({ length: 30 }, (_, index) => `action ${index}`);
+  compactActionHistory(history, 16);
+  assert.equal(history.length, 17);
+  assert.match(history[0], /14 actions .* summarized/);
+  assert.equal(history.at(-1), "action 29");
 });
 
 test("new project detection distinguishes setup from edits", async () => {
