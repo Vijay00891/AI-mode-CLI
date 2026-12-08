@@ -52,7 +52,7 @@ const execFileAsync = promisify(execFile);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIRECT = join(SCRIPT_DIR, "direct-ask.mjs");
 const DEFAULT_BROWSER = join(SCRIPT_DIR, "browser-ask.mjs");
-const VERSION = "0.12.1";
+const VERSION = "0.12.2";
 const MIN_PROMPT_CHARS = 4000;
 const MAX_IMAGE_PROMPT_CHARS = 8192;
 // AI Mode answers image threads more reliably when the first sentence is a
@@ -6258,7 +6258,8 @@ class Session {
       file: found.file,
       resumed: true,
       turns: results.length,
-      createdAt: this.createdAt
+      createdAt: this.createdAt,
+      version: String(meta.version || "")
     };
   }
 
@@ -6297,6 +6298,15 @@ class Session {
       this.completed.push({ request: result.request || "", summary: result.summary || "", files });
       if (this.completed.length > 8) this.completed.shift();
       await this.clearPendingTask();
+    } else if (result.incomplete && this.activeTask) {
+      // A no-progress stop, step cap, declined apply, or unfinished turn is also
+      // resumable. Keep the plan and staged files instead of dropping them.
+      this.activeTask.latest =
+        String(result.summary || this.activeTask.latest || "");
+      this.activeTask.steps = Number(result.steps) || this.activeTask.steps || 0;
+      await this.savePendingTask(
+        result.summary || "The agent stopped before finishing the task."
+      );
     }
   }
 
@@ -7507,6 +7517,7 @@ async function runAgent(session, request, options) {
     ? [...resumed.userAnswers]
     : [];
   const readCache = new Map();
+  const readDuplicateCounts = new Map();
   let readSeq = 0;
   const notices = [];
   let plan = Array.isArray(resumed?.plan) ? [...resumed.plan] : [];
@@ -7545,6 +7556,7 @@ async function runAgent(session, request, options) {
 
   function noteProgress({ keepShellRepeats = false } = {}) {
     if (!keepShellRepeats) shellRepeatCounts.clear();
+    readDuplicateCounts.clear();
   }
 
   async function confirmFsMutation(label, detail) {
@@ -7927,6 +7939,19 @@ async function runAgent(session, request, options) {
               existing.startLine === read.startLine &&
               existing.endLine === read.endLine
           );
+        if (duplicate) {
+          const repeats = (readDuplicateCounts.get(read.rel) || 0) + 1;
+          readDuplicateCounts.set(read.rel, repeats);
+          if (repeats > 2) {
+            stopReason =
+              `Stopped because the agent re-read ${read.rel} ${repeats} times while its ` +
+              "content was already in context, without making an edit or staging a file.";
+            summary = stopReason;
+            actionHistory.push(stopReason);
+            if (!options.json) uiWarning(stopReason);
+            break;
+          }
+        }
         if (alreadyStaged) {
           actionHistory.push(`re-read ${read.rel} (already staged)`);
           latest =
@@ -10673,6 +10698,12 @@ async function main() {
         if (session.pendingTask?.request) {
           uiNote(
             `interrupted: ${clip(session.pendingTask.request, 90)}\n  Type continue (or resume) to pick up where it stopped.`
+          );
+        }
+        if (info.version && info.version !== VERSION) {
+          uiWarning(
+            `This transcript started under aimode ${info.version}; the running CLI is ${VERSION}. ` +
+              "Interruptions recorded before 0.12.1 have no saved plan or staged files, so those old turns may need the request again."
           );
         }
       }

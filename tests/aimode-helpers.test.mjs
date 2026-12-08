@@ -655,12 +655,32 @@ test("an interrupted task persists its plan and staged file for continue", async
     assert.equal(change.rel, "app.js");
     assert.equal(change.newText, "const value = 2;\n");
 
+    // A no-progress stop also saves a resumable checkpoint.
+    second.activeTask = {
+      request: "change the value to 2",
+      plan: ["read app.js", "stage the new value"],
+      actionHistory: ["re-read app.js (content already provided)"],
+      userAnswers: [],
+      latest: "re-read app.js",
+      steps: 5,
+      appliedChanges: []
+    };
+    await second.finishTurn({
+      request: "change the value to 2",
+      summary: "Stopped because the agent re-read app.js repeatedly.",
+      steps: 5,
+      changes: [],
+      incomplete: true
+    });
+    assert.ok(second.pendingTask);
+    assert.match(second.pendingTask.message, /re-read app\.js/i);
+
     // A completed turn clears the checkpoint so a later "continue" does not
     // resurrect an old task.
     await second.finishTurn({
       request: "change the value to 2",
       summary: "done",
-      steps: 4,
+      steps: 6,
       changes: [],
       incomplete: false
     });
