@@ -52,7 +52,7 @@ const execFileAsync = promisify(execFile);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIRECT = join(SCRIPT_DIR, "direct-ask.mjs");
 const DEFAULT_BROWSER = join(SCRIPT_DIR, "browser-ask.mjs");
-const VERSION = "0.13.0";
+const VERSION = "0.13.1";
 const MIN_PROMPT_CHARS = 4000;
 const MAX_IMAGE_PROMPT_CHARS = 8192;
 // AI Mode answers image threads more reliably when the first sentence is a
@@ -2834,7 +2834,26 @@ function extractLooseCompletionAction(answer, expectedNonce) {
 function decodeTransportContent(value) {
   // Usually JSON.parse already turned \u003c into <. This catches a model that
   // double-escaped the sequence while trying to protect HTML from AI Mode.
-  return String(value)
+  // AI Mode sometimes inserts a line break immediately after the backslash,
+  // splitting "\u005b" into "\\\nu005b". Rejoin those protected escapes before
+  // the normal decoding pass; otherwise Babel reports "Expecting Unicode escape
+  // sequence \uXXXX" and a valid patch is rejected.
+  const protectedChars = {
+    "003c": "<",
+    "003e": ">",
+    "002a": "*",
+    "005b": "[",
+    "005d": "]",
+    "0060": "`"
+  };
+  const joined = String(value).replace(
+    /\\([ \t]*\r?\n\s*)u([0-9a-fA-F]{4})/g,
+    (match, gap, hex) => {
+      const decoded = protectedChars[hex.toLowerCase()];
+      return decoded === undefined ? `\\u${hex}` : decoded;
+    }
+  );
+  return joined
     .replace(/\\u003c(?=\/?[A-Za-z!])/g, "<")
     .replace(/\\u003e/g, ">")
     // AI Mode also renders Markdown emphasis and citation markers. Asterisks
@@ -6527,7 +6546,10 @@ class Session {
         }
         const existing =
           item.isNew ? null : await readFileBytes(target.target, target.rel);
-        const newText = String(item.newText ?? "");
+        // Pending snapshots can predate a transport repair. Run the same
+        // normalization a fresh write gets so resuming an old interrupted turn
+        // does not replay a split \u005b / \u003c escape forever.
+        const newText = normalizeWriteContent(target.rel, String(item.newText ?? ""));
         const newBytes = Buffer.from(newText, "utf8");
         restored.set(target.key, {
           rel: target.rel,

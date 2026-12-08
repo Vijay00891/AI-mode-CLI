@@ -224,6 +224,21 @@ test("transport content decodes protected backticks", () => {
   assert.equal(decodeTransportContent("const a = \\u005b1, 2\\u005d;"), "const a = [1, 2];");
 });
 
+test("transport content rejoins escapes split across an AI Mode line break", () => {
+  assert.equal(
+    decodeTransportContent("const active = caseItems\\\nu005bitem.id"),
+    "const active = caseItems[item.id"
+  );
+  assert.equal(
+    decodeTransportContent("\\\n\nu003cp className=\"note\">"),
+    "<p className=\"note\">"
+  );
+  assert.equal(
+    decodeTransportContent("const a = \\\r\n  u005b1, 2\\\r\n  u005d;"),
+    "const a = [1, 2];"
+  );
+});
+
 test("stripped JSX comment asterisks are repaired", () => {
   assert.equal(repairJsxCommentAsterisks("  {/ Header /}"), "  {/* Header */}");
   assert.equal(
