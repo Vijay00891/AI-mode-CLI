@@ -5,6 +5,137 @@ Chrome profile and stored in a local Node hub. There is no licensed API, no
 Playwright session, and no cloud account for the bridge itself. The hub owns the
 queue, chats, uploads, and reading UI; Chrome does the answering.
 
+## Start here: install and use the coding CLI
+
+`aimode-cli` is the main tool in this repository. It is a terminal coding agent
+that uses **your own Google AI Mode browser session**. It can inspect a project,
+make a plan, stage edits, run install/build/test commands, and resume an
+interrupted task. It is not an official Google API, and it does **not** need an
+API key.
+
+Each person uses their own Google account and their own local Chrome profile.
+You never need to share your account, cookies, or `aimode-profile` folder with
+anyone else.
+
+### How it works
+
+1. `aimode-chrome` opens Chrome with a separate, dedicated profile.
+2. You sign in to Google once in that window. AI Mode answers through that
+   browser session, so there is no API key to create.
+3. `aimode` reads your project, asks AI Mode what to do next, and shows the
+   proposed change.
+4. File writes are staged so you can review the diff before applying it.
+5. Shell commands run only with your permission. The session is saved, so
+   `continue` or `/resume` can pick up an interrupted task.
+
+### What you need
+
+- **Node.js 20 or newer**
+- **Google Chrome**
+- A Google account with access to **AI Mode**
+- Windows, macOS, or Linux
+
+### 1. Install the CLI
+
+```bash
+npm install -g aimode-cli
+```
+
+If you prefer to run from source:
+
+```bash
+git clone https://github.com/Vijay00891/AI-mode-CLI.git
+cd AI-mode-CLI
+npm install
+```
+
+When running from source, use `node tools/aimode.mjs` instead of `aimode` in
+the examples below.
+
+### 2. Start the dedicated Chrome window
+
+```bash
+aimode-chrome
+```
+
+On the first run:
+
+1. Sign in with the Google account you want AI Mode to use. A **separate
+   Google account** is recommended.
+2. Open `https://www.google.com` and complete any consent or captcha check.
+3. Leave that Chrome window open while you use `aimode`. Closing it stops AI
+   Mode from answering.
+
+Do not use your everyday Chrome profile. The CLI uses the dedicated
+`%USERPROFILE%\aimode-profile` profile by default.
+
+### 3. Open a project
+
+```bash
+cd C:\path\to\your-project
+aimode
+```
+
+Then describe what you want in normal language:
+
+```text
+create a separate cart page instead of the sidebar cart
+```
+
+You can also run one request without the interactive prompt:
+
+```bash
+aimode --root C:\path\to\your-project "add a login page"
+```
+
+To use an image as a reference:
+
+```bash
+aimode --root C:\path\to\your-project "make it match this screenshot" --image C:\path\to\shot.png
+```
+
+Inside the interactive CLI, use `/image C:\path\to\shot.png`, press `Ctrl+V`
+for a clipboard screenshot, or run `/paste` if the terminal captures `Ctrl+V`.
+
+### 4. Check that it works
+
+```bash
+aimode --version
+```
+
+Inside the CLI:
+
+```text
+/status     show the workspace, Chrome/session state, and context size
+/help       list commands
+/image <path>  attach an image
+/files         list attached files
+/mode       change manual, semi-automatic, or automatic permissions
+/compact    compact old context; keeps the plan and staged files
+```
+
+Type `/` to open the command menu, use Up/Down to choose, and `Tab` to
+complete. Press `Esc` twice or `Ctrl+C` to exit.
+
+### First-run tips
+
+- New or empty projects are inspected and planned before code is written.
+- Writes are **staged** first. Review the diff, then apply it.
+- Shell commands ask for permission unless you enable shell access with
+  `/shell on` or `--allow-shell`.
+- `--full-control` / `--yolo` enables shell and skips confirmations. Use it only
+  in a project you trust.
+- Use `--workspace-only` when the agent should not read or write outside the
+  project.
+- If Chrome is not found, set `AIMODE_CHROME` to the Chrome executable. Profile
+  and port can be changed with `AIMODE_PROFILE_DIR`, `AIMODE_CDP_PORT`, and
+  `AIMODE_CDP`.
+
+If something does not work, see the **Troubleshooting** section near the bottom
+of this file. For the optional browser hub and extension, continue below.
+
+## Architecture
+
 ```
 chat UI / API / popup
         │  POST /ask { q, chatId?, files? }
