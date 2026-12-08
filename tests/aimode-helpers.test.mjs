@@ -583,6 +583,34 @@ test("action history compaction keeps a short recent trail", () => {
   assert.equal(history.at(-1), "action 29");
 });
 
+test("reading a newly staged file returns staged content, not file not found", async () => {
+  const root = await mkdtemp(join(tmpdir(), "aimode-staged-read-"));
+  try {
+    const session = new Session(
+      root,
+      { workspaceOnly: true, mode: "full", config: {} },
+      root,
+      null
+    );
+    const text = "export default function CartPage() {\n  return null;\n}\n";
+    await session.stageWrite("src/CartPage.jsx", text);
+    const read = await session.readForAgent("src/CartPage.jsx");
+    assert.equal(read.content, text);
+    assert.equal(read.staged, true);
+    assert.equal(read.full, true);
+    await session.stageEdit("src/CartPage.jsx", "return null;", "return <main />;");
+    const edited = await session.readForAgent("src/CartPage.jsx");
+    assert.match(edited.content, /return <main \/>;/);
+    assert.equal(edited.staged, true);
+    await assert.rejects(
+      () => session.readForAgent("src/Missing.jsx"),
+      /File not found/
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("new project detection distinguishes setup from edits", async () => {
   const root = await mkdtemp(join(tmpdir(), "aimode-plan-"));
   try {

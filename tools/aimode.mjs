@@ -52,7 +52,7 @@ const execFileAsync = promisify(execFile);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIRECT = join(SCRIPT_DIR, "direct-ask.mjs");
 const DEFAULT_BROWSER = join(SCRIPT_DIR, "browser-ask.mjs");
-const VERSION = "0.13.1";
+const VERSION = "0.13.2";
 const MIN_PROMPT_CHARS = 4000;
 const MAX_IMAGE_PROMPT_CHARS = 8192;
 // AI Mode answers image threads more reliably when the first sentence is a
@@ -3953,7 +3953,6 @@ function markPromptReadVisibility(readCache, prompt, promptStep) {
 // - refresh: content was clipped/evicted/changed, or the model retried after a
 //   stub. This is the escape hatch; it always returns real content.
 function decideReadAction({ existing, read, promptStep, alreadyStaged = false }) {
-  if (alreadyStaged) return "staged";
   if (!existing) return "fresh";
   const sameRead =
     existing.hash === read.hash &&
@@ -3962,6 +3961,10 @@ function decideReadAction({ existing, read, promptStep, alreadyStaged = false })
     existing.endLine === read.endLine;
   if (!sameRead) return "fresh";
   const fullyVisible = existing.lastSentStep === promptStep && existing.lastSentFully;
+  // The staged revision is authoritative, but it still has to be visible in
+  // the prompt. If it was clipped or evicted, return it again just like any
+  // other file instead of claiming it is "already staged".
+  if (alreadyStaged) return fullyVisible ? "staged" : "refresh";
   if (!fullyVisible) return "refresh";
   const retriedAfterStub =
     existing.lastStubStep === promptStep - 1 && existing.lastStubHash === read.hash;
@@ -5232,6 +5235,7 @@ ${skillsText ? `- Skills are optional local workflows. Load one with the skill a
 - Files shown in "Files read or staged in this request" are the current content. Do not re-read them to verify, to review, or because the user reports a UI problem; use the content already shown. Re-read only a file that is not in that section, or a line range that was shortened or omitted. When a file is already complete in context, the next action must be edit, write, apply, or done.
 - Do not list the same directory repeatedly; its listing is already in "Latest tool result" or the workspace tree.
 - You may stage a file more than once, but each revision must be materially different. Once it is staged, move on to apply and verification.
+- A staged new file does not exist on disk until apply. Reading it returns the staged revision; a shell listing or stat may not show it. Never treat that as a failed write, and never recreate the file just because the disk copy is missing.
 - If the user says an element is missing, the page is blank/broken, or asks you to review, first find the actual cause. Check that HTML tags are closed, that the linked CSS/JS files exist, and that IDs/classes used by JavaScript exist in the HTML. Never fix a UI report by rewriting the same file with identical content.
 - TRANSPORT SAFETY: Google AI Mode deletes raw HTML tags, Markdown backticks, and Markdown-sensitive punctuation from replies before the CLI can read them. In every "content", "old", and "new" string, encode each less-than sign as \\u003c, each greater-than sign as \\u003e, each backtick as \\u0060, each asterisk as \\u002a, each opening square bracket as \\u005b, and each closing square bracket as \\u005d. The CLI decodes these back to <, >, \\u0060, *, [, and ] before matching or writing. Example content fragment: \\u003cdiv class=\\"box\\"\\u003eHi\\u003c/div\\u003e, \\u0060Hello \\u0024{name}\\u0060, and a JSX comment \\u007b\\u002f\\u002a note \\u002a\\u002f\\u007d. Apply this to HTML, CSS, JavaScript, JSX, TypeScript, Python, Java, and any other source file. Never place raw HTML tags, raw backticks, raw asterisks, or raw square brackets inside content, old, or new. Prefer ordinary quotes and string concatenation over JavaScript template literals whenever the result is equivalent; fewer backticks means fewer transport failures.
 - Use ask only when a specific missing decision blocks all progress. If the request is vague or is only a greeting, inspect the workspace and explain what you found through done.summary instead of asking a generic "How can I help?" question.
@@ -6792,7 +6796,7 @@ class Session {
 
   async readForAgent(rel, start, end, remember = true) {
     this.requirePermission("read", rel);
-    const target = await readTargetFor(this.root, rel, true, this.allowOutsideReads);
+    const target = await readTargetFor(this.root, rel, false, this.allowOutsideReads);
     if (isImagePath(target.rel)) {
       throw new AimodeError(
         `${target.rel} is an image; attach it with @${target.rel} or --image instead of reading it as text.`,
@@ -6800,7 +6804,35 @@ class Session {
         true
       );
     }
-    const original = await readFileBytes(target.target, target.rel);
+    // A write is staged, not applied yet. Reading the new file from disk would
+    // fail (the file does not exist until apply) and a read of a modified file
+    // would show stale content. The staged revision is the authoritative view
+    // for the agent until it is applied.
+    const staged = this.staged?.get(target.key);
+    let original;
+    if (staged) {
+      const bytes = staged.newBytes || Buffer.from(String(staged.newText ?? ""), "utf8");
+      const content = bytes.toString("utf8");
+      const bom = content.charCodeAt(0) === 0xfeff;
+      const body = bom ? content.slice(1) : content;
+      if (PRIVATE_KEY_RE.test(body)) {
+        throw new AimodeError(`Refusing to send a file containing a private key: ${target.rel}`);
+      }
+      original = {
+        bytes,
+        content,
+        body,
+        bom,
+        eol: staged.eol || (body.includes("\r\n") ? "\r\n" : "\n"),
+        hash: hashBytes(bytes),
+        mode: staged.mode
+      };
+    } else {
+      if (!target.exists) {
+        throw new AimodeError(`File not found: ${rel}`, 2, true);
+      }
+      original = await readFileBytes(target.target, target.rel);
+    }
     const lines = original.body.split("\n");
     const totalLines = lines.length;
     let startLine = start === undefined ? 1 : Math.max(1, Math.min(totalLines, start));
@@ -6836,7 +6868,8 @@ class Session {
       totalLines,
       startLine,
       endLine,
-      hash: original.hash
+      hash: original.hash,
+      staged: Boolean(staged)
     };
   }
 
@@ -8051,7 +8084,7 @@ async function runAgent(session, request, options) {
       } else if (action.action === "read") {
         const read = await session.readForAgent(action.path, action.start, action.end);
         const existing = readCache.get(read.rel);
-        const alreadyStaged = Boolean(existing?.staged);
+        const alreadyStaged = Boolean(read.staged);
         const decision = decideReadAction({
           existing,
           read,
@@ -8097,6 +8130,7 @@ async function runAgent(session, request, options) {
             truncated: read.truncated,
             hash: read.hash,
             seq: ++readSeq,
+            staged: Boolean(read.staged),
             // Keep the no-progress count across a refresh of the same read.
             // A genuinely new/changed read starts fresh.
             stubCount: refreshed ? Math.min(2, Number(existing?.stubCount) || 0) : 0,
@@ -8121,11 +8155,13 @@ async function runAgent(session, request, options) {
               "For a localized change, use a targeted edit; otherwise read the remaining line ranges before rewriting the whole file.";
           }
           if (!options.json) {
-            const meta = refreshed
-              ? "refreshed"
-              : read.full
-                ? "complete"
-                : `lines ${read.startLine}-${read.endLine} of ${read.totalLines}`;
+            const meta = read.staged
+              ? "staged version"
+              : refreshed
+                ? "refreshed"
+                : read.full
+                  ? "complete"
+                  : `lines ${read.startLine}-${read.endLine} of ${read.totalLines}`;
             uiAction(glyph.read, "read", `${blue(read.rel)} ${dim(meta)}`);
           }
         }
@@ -8667,7 +8703,11 @@ async function runAgent(session, request, options) {
               ? `Before done, apply the files so shell can see them, then install if needed and run ${projectVerifyText(project)}.`
               : "Continue staging the remaining files. When the implementation is staged, call apply before running install/build/test; call done only after verification passes.") +
             " Do not read the same file again just to verify it; the CLI already has the complete staged content.";
-          if (!options.json) uiAction(glyph.write, "write", blue(result.rel));
+          if (!options.json) {
+            // "write" is a staged revision until apply. Say so explicitly; the
+            // file may not exist on disk yet, and that is not a failed write.
+            uiAction(glyph.write, "write", `${blue(result.rel)} ${dim("(staged)")}`);
+          }
           if (seen >= 2) {
             stopReason =
               `Stopped because the agent staged ${result.rel} with content it had ` +
