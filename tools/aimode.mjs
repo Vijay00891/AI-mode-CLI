@@ -1452,6 +1452,49 @@ function parseSessionText(text) {
   return events;
 }
 
+function pendingTaskFromEvents(events) {
+  let pending = null;
+  let resolvedAt = -1;
+  let lastUser = null;
+  let lastError = null;
+  events.forEach((event, index) => {
+    if (event.type === "pending") {
+      pending = event;
+      resolvedAt = -1;
+    } else if (event.type === "result" || event.type === "pending_cleared") {
+      pending = null;
+      resolvedAt = index;
+    } else if (event.type === "error") {
+      lastError = { event, index };
+    } else if (event.type === "user" && event.request) {
+      lastUser = { event, index };
+    }
+  });
+  if (!pending && lastError && lastError.index > resolvedAt) {
+    return {
+      request: lastError.event.request || "",
+      message: lastError.event.message || "",
+      plan: [],
+      actionHistory: [],
+      userAnswers: [],
+      staged: [],
+      appliedChanges: []
+    };
+  }
+  if (!pending && lastUser && lastUser.index > resolvedAt) {
+    return {
+      request: lastUser.event.request || "",
+      message: "",
+      plan: [],
+      actionHistory: [],
+      userAnswers: [],
+      staged: [],
+      appliedChanges: []
+    };
+  }
+  return pending;
+}
+
 async function listSessions(root, limit = 20) {
   const dir = sessionDirFor(root);
   let names;
@@ -1478,6 +1521,7 @@ async function listSessions(root, limit = 20) {
     const meta = events.find((event) => event.type === "session_meta") || {};
     const firstUser = events.find((event) => event.type === "user" && event.request);
     const results = events.filter((event) => event.type === "result");
+    const pending = pendingTaskFromEvents(events);
     records.push({
       id: String(meta.id || name.replace(/\.jsonl$/, "")),
       file,
@@ -1485,7 +1529,9 @@ async function listSessions(root, limit = 20) {
       createdAt: meta.createdAt || info.birthtime.toISOString(),
       title: String(firstUser?.request || "(empty session)"),
       turns: results.length,
-      mode: meta.mode || ""
+      mode: meta.mode || "",
+      pending: Boolean(pending),
+      pendingRequest: String(pending?.request || "")
     });
   }
   records.sort((a, b) => String(b.updated).localeCompare(String(a.updated)));
@@ -6213,45 +6259,7 @@ class Session {
     // Restore an interrupted turn. A pending event carries plan, staged file
     // contents, and action history. Older sessions only have an unanswered
     // user/error event, so fall back to its request and message.
-    let pending = null;
-    let resolvedAt = -1;
-    let lastUser = null;
-    let lastError = null;
-    events.forEach((event, index) => {
-      if (event.type === "pending") {
-        pending = event;
-        resolvedAt = -1;
-      } else if (event.type === "result" || event.type === "pending_cleared") {
-        pending = null;
-        resolvedAt = index;
-      } else if (event.type === "error") {
-        lastError = { event, index };
-      } else if (event.type === "user" && event.request) {
-        lastUser = { event, index };
-      }
-    });
-    if (!pending && lastError && lastError.index > resolvedAt) {
-      pending = {
-        request: lastError.event.request || "",
-        message: lastError.event.message || "",
-        plan: [],
-        actionHistory: [],
-        userAnswers: [],
-        staged: [],
-        appliedChanges: []
-      };
-    } else if (!pending && lastUser && lastUser.index > resolvedAt) {
-      pending = {
-        request: lastUser.event.request || "",
-        message: "",
-        plan: [],
-        actionHistory: [],
-        userAnswers: [],
-        staged: [],
-        appliedChanges: []
-      };
-    }
-    this.pendingTask = pending;
+    this.pendingTask = pendingTaskFromEvents(events);
     this.activeTask = null;
     return {
       id: this.id,
@@ -10463,12 +10471,13 @@ async function handleCommand(session, line) {
     uiAction(glyph.ring, "sessions", dim(`${sessions.length} recent`));
     for (const item of sessions) {
       const mark = item.id === session.id ? accent("*") : dim(" ");
+      const pending = item.pending ? ` ${yellow("pending")}` : "";
       console.log(
         `  ${mark} ${blue(item.id)} ${dim(item.updated.slice(0, 16).replace("T", " "))} ` +
-          `${dim(`${item.turns} turn${item.turns === 1 ? "" : "s"}`)} ${clip(item.title, 70)}`
+          `${dim(`${item.turns} turn${item.turns === 1 ? "" : "s"}`)}${pending} ${clip(item.title, 70)}`
       );
     }
-    uiNote("use /resume <id> or aimode --resume <id>");
+    uiNote("use /resume <id> or aimode --resume <id>; pending sessions have an interrupted task");
     return;
   }
   if (command === "/resume") {
@@ -10479,8 +10488,9 @@ async function handleCommand(session, line) {
         return;
       }
       for (const item of sessions) {
+        const pending = item.pending ? ` ${yellow("pending")}` : "";
         console.log(
-          `  ${dim(glyph.bar)} ${blue(item.id)} ${dim(`${item.turns} turn${item.turns === 1 ? "" : "s"}`)} ${clip(item.title, 60)}`
+          `  ${dim(glyph.bar)} ${blue(item.id)} ${dim(`${item.turns} turn${item.turns === 1 ? "" : "s"}`)}${pending} ${clip(item.title, 60)}`
         );
       }
       uiNote("use /resume <id>");
